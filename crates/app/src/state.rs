@@ -9,6 +9,7 @@ use ram_core::alerts::{Alert, AlertRules};
 use ram_core::auto::AutoClear;
 use ram_core::checkup::{self, Finding};
 use ram_core::closing::{CloseState, CloseTracker};
+use ram_core::fixes::{self, Action};
 use ram_core::game::{Detection, GameDetector, GameMode};
 use ram_core::history::LongHistory;
 use ram_core::settings::Settings;
@@ -25,6 +26,10 @@ pub const RECENT_LEN: usize = 60;
 const AUTO_STATUS_MIN: u64 = 25 * MIB;
 const STATUS_DURATION: Duration = Duration::from_secs(4);
 const GROWTH_WINDOW: Duration = Duration::from_secs(60);
+
+/// A finished background check-up: its facts, and the messages from any
+/// fixes it ran first.
+type CheckupResult = (String, Vec<Result<String, String>>);
 
 pub struct State {
     pub source: Box<dyn MemorySource>,
@@ -48,7 +53,7 @@ pub struct State {
     pub pending_alerts: Vec<Alert>,
     pub startup: Vec<StartupEntry>,
     pub findings: Vec<Finding>,
-    checkup: Option<Receiver<String>>,
+    checkup: Option<Receiver<CheckupResult>>,
     pub status: Option<(String, Instant)>,
 
     // Models the UI's lists are bound to.
@@ -339,14 +344,31 @@ impl State {
 
     /// Runs the check-up in the background; results arrive via `tick`.
     pub fn start_checkup(&mut self) {
+        self.run_actions(Vec::new());
+    }
+
+    /// Runs check-up buttons (fix, undo, open), then checks again so the
+    /// list shows the result. In the background: changing the screen's
+    /// refresh rate takes a moment.
+    pub fn run_actions(&mut self, actions: Vec<Action>) {
         if self.checkup.is_some() {
             return;
         }
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(checkup::gather_facts());
+            let results = actions.iter().map(fixes::run).collect();
+            let _ = sender.send((checkup::gather_facts(), results));
         });
         self.checkup = Some(receiver);
+    }
+
+    /// Every Fix button in the current findings.
+    pub fn fixable(&self) -> Vec<Action> {
+        self.findings
+            .iter()
+            .filter_map(|f| f.action.clone())
+            .filter(|action| matches!(action, Action::Fix(_)))
+            .collect()
     }
 
     pub fn checkup_running(&self) -> bool {
@@ -356,9 +378,16 @@ impl State {
     fn poll_checkup(&mut self) {
         let Some(receiver) = &self.checkup else { return };
         match receiver.try_recv() {
-            Ok(facts) => {
+            Ok((facts, results)) => {
                 self.findings = checkup::evaluate(&facts, &self.snap);
                 self.checkup = None;
+                let failed: Vec<String> = results.iter().filter_map(|r| r.clone().err()).collect();
+                match (results.len(), failed.first()) {
+                    (0, _) => {}
+                    (_, Some(err)) => self.set_status(err.clone()),
+                    (1, None) => self.set_status(results[0].clone().unwrap_or_default()),
+                    (n, None) => self.set_status(format!("Fixed {n} things")),
+                }
             }
             Err(TryRecvError::Disconnected) => self.checkup = None,
             Err(TryRecvError::Empty) => {}

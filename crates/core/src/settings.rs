@@ -45,6 +45,8 @@ pub struct Settings {
     pub theme: Theme,
     /// Turn game mode on when a game starts, off when it exits.
     pub auto_game_mode: bool,
+    /// Show the RAM use as a number on the tray icon.
+    pub tray_percent: bool,
     /// Apps game mode closes when it turns on.
     pub close_when_gaming: Vec<String>,
     /// Per-app RAM caps in bytes.
@@ -62,6 +64,7 @@ impl Default for Settings {
             alerts: true,
             theme: Theme::System,
             auto_game_mode: true,
+            tray_percent: true,
             close_when_gaming: Vec::new(),
             limits: BTreeMap::new(),
         }
@@ -121,6 +124,7 @@ impl Settings {
                 "alerts" => settings.alerts = flag,
                 "theme" => settings.theme = Theme::from_index(value.parse().unwrap_or(0)),
                 "auto_game_mode" => settings.auto_game_mode = flag,
+                "tray_percent" => settings.tray_percent = flag,
                 "close_when_gaming" => {
                     settings.close_when_gaming = value
                         .split('|')
@@ -154,7 +158,7 @@ impl Settings {
             .map(|(name, bytes)| format!("{name}:{}", bytes / crate::MIB))
             .collect();
         format!(
-            "auto_clear={}\nauto_threshold={}\nauto_interval={}\nstart_with_windows={}\nadmin_mode={}\nalerts={}\ntheme={}\nauto_game_mode={}\nclose_when_gaming={}\nlimits={}\n",
+            "auto_clear={}\nauto_threshold={}\nauto_interval={}\nstart_with_windows={}\nadmin_mode={}\nalerts={}\ntheme={}\nauto_game_mode={}\ntray_percent={}\nclose_when_gaming={}\nlimits={}\n",
             self.auto_clear,
             self.auto_threshold,
             self.auto_interval,
@@ -163,6 +167,7 @@ impl Settings {
             self.alerts,
             self.theme.index(),
             self.auto_game_mode,
+            self.tray_percent,
             self.close_when_gaming.join("|"),
             limits.join("|"),
         )
@@ -184,6 +189,7 @@ mod tests {
             alerts: false,
             theme: Theme::Dark,
             auto_game_mode: false,
+            tray_percent: false,
             close_when_gaming: vec!["Chrome".into(), "Spotify".into()],
             limits: BTreeMap::from([("Chrome".into(), 2048 * crate::MIB), ("Discord".into(), 512 * crate::MIB)]),
         };

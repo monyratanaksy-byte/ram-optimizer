@@ -21,6 +21,9 @@ export struct FindingRow {
     level: int,
     title: string,
     detail: string,
+    // Button text ("Fix", "Undo", "Open"); empty for no button.
+    action: string,
+    action-id: string,
 }
 
 export struct AppRow {
@@ -842,6 +845,9 @@ export component GamingRowView inherits Rectangle {
 
 export component FindingRowView inherits HorizontalLayout {
     in property <FindingRow> finding;
+    // Disabled while the check-up runs, so buttons can't stack up.
+    in property <bool> busy;
+    callback act(string);
 
     spacing: 10px;
 
@@ -861,5 +867,22 @@ export component FindingRowView inherits HorizontalLayout {
         spacing: 2px;
         Text { text: root.finding.title; font-size: 12px; color: Palette.ink; wrap: word-wrap; }
         Text { text: root.finding.detail; font-size: 11px; color: Palette.ink-soft; wrap: word-wrap; }
+    }
+
+    if root.finding.action != "" : VerticalLayout {
+        alignment: start;
+        NeuButton {
+            height: 28px;
+            depth: 3px;
+            text: root.finding.action;
+            label: root.finding.action + ": " + root.finding.title;
+            font-size: 11px;
+            accent-when-active: false;
+            clicked => {
+                if (!root.busy) {
+                    root.act(root.finding.action-id);
+                }
+            }
+        }
     }
 }

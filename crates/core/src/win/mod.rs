@@ -10,6 +10,7 @@
 pub mod autostart;
 mod checkup;
 pub mod instance;
+pub(crate) mod perf;
 pub mod registry;
 mod startup;
 
@@ -204,6 +205,8 @@ pub struct WindowsSource {
     /// Every app name seen in the latest scan, including processes too
     /// small or too protected to measure.
     running: HashSet<String>,
+    /// Game executables already saved for the check-up.
+    remembered_games: HashSet<String>,
     free_counter: Option<FreeCounter>,
 }
 
@@ -229,6 +232,7 @@ impl WindowsSource {
             lowered: HashMap::new(),
             compressed: 0,
             running: HashSet::new(),
+            remembered_games: HashSet::new(),
             free_counter: FreeCounter::new(),
         }
     }
@@ -471,6 +475,9 @@ impl MemorySource for WindowsSource {
         let stem = exe.to_lowercase();
         let stem = stem.strip_suffix(".exe").unwrap_or(&stem);
         let looks_like_game = in_game_folder || (covers_monitor(window) && !NOT_GAMES.contains(&stem));
+        if looks_like_game && self.remembered_games.insert(lower_path) {
+            perf::remember_game(&path);
+        }
         looks_like_game.then_some(name)
     }
 

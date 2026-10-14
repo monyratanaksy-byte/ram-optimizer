@@ -1,8 +1,11 @@
-//! RAM check-up: turns facts about the memory setup into findings.
+//! Check-up: turns facts about the PC into findings, some with a button to
+//! fix them (see [`crate::fixes`]).
 //!
 //! The facts come as `key|value|...` lines (on Windows, read from the
-//! firmware tables and registry), so the rules here can be tested anywhere.
+//! firmware tables, registry and display settings), so the rules here can be
+//! tested anywhere.
 
+use crate::fixes::{Action, FixId};
 use crate::{format_size, to_gb, MemorySnapshot, GIB};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +20,7 @@ pub struct Finding {
     pub level: Level,
     pub title: String,
     pub detail: String,
+    pub action: Option<Action>,
 }
 
 impl Finding {
@@ -25,7 +29,13 @@ impl Finding {
             level,
             title: title.into(),
             detail: detail.into(),
+            action: None,
         }
+    }
+
+    fn with(mut self, action: Option<Action>) -> Self {
+        self.action = action;
+        self
     }
 }
 
@@ -47,6 +57,21 @@ struct Facts {
     compression: Option<bool>,
     /// Laptops pick RAM speed themselves and rarely offer XMP or EXPO.
     laptop: bool,
+    /// Power plan or mode: saver, efficiency, balanced, better, best or high.
+    power: Option<String>,
+    on_battery: bool,
+    /// Each screen's current and highest refresh rate, in Hz.
+    displays: Vec<(u32, u32)>,
+    gpus: Vec<String>,
+    /// Games seen running, and whether they're set to the gaming graphics card.
+    games: Vec<(String, bool)>,
+    background_recording: Option<bool>,
+    game_mode: Option<bool>,
+    gpu_scheduling: Option<bool>,
+    /// System drive, free and total bytes.
+    disk: Option<(String, u64, u64)>,
+    /// Fixes that can be undone.
+    undo: Vec<FixId>,
 }
 
 /// SMBIOS chassis types for portable PCs (laptop, notebook, convertible...).
@@ -66,6 +91,24 @@ fn parse(lines: &str) -> Facts {
             ["slots", count] => facts.slots = count.parse().ok().filter(|&n| n > 0),
             ["autopagefile", value] => facts.auto_page_file = parse_bool(value),
             ["compression", value] => facts.compression = parse_bool(value),
+            ["power", mode] => facts.power = Some(mode.trim().to_string()),
+            ["battery", value] => facts.on_battery = parse_bool(value) == Some(true),
+            ["display", _name, current, max] => {
+                if let (Ok(current), Ok(max)) = (current.parse(), max.parse()) {
+                    facts.displays.push((current, max));
+                }
+            }
+            ["gpu", name] => facts.gpus.push(name.trim().to_string()),
+            ["game", path, on_gpu] => facts.games.push((game_name(path), parse_bool(on_gpu) == Some(true))),
+            ["recording", value] => facts.background_recording = parse_bool(value),
+            ["gamemode", value] => facts.game_mode = parse_bool(value),
+            ["hags", value] => facts.gpu_scheduling = parse_bool(value),
+            ["disk", drive, free, total] => {
+                if let (Ok(free), Ok(total)) = (free.parse(), total.parse()) {
+                    facts.disk = Some((drive.to_string(), free, total));
+                }
+            }
+            ["undo", key] => facts.undo.extend(FixId::from_key(key.trim())),
             ["chassis", types] => {
                 facts.laptop = types
                     .split(',')
@@ -76,6 +119,15 @@ fn parse(lines: &str) -> Facts {
         }
     }
     facts
+}
+
+/// "C:\\Riot Games\\VALORANT\\live\\VALORANT.exe" -> "VALORANT".
+fn game_name(path: &str) -> String {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    match file.len().checked_sub(4).and_then(|i| Some((i, file.get(i..)?))) {
+        Some((i, ext)) if ext.eq_ignore_ascii_case(".exe") => file[..i].to_string(),
+        _ => file.to_string(),
+    }
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
@@ -90,11 +142,9 @@ fn parse_bool(value: &str) -> Option<bool> {
 /// the UI thread. Elsewhere it returns demo facts.
 pub fn gather_facts() -> String {
     #[cfg(windows)]
-    {
-        crate::win::checkup_facts()
-    }
+    let memory = crate::win::checkup_facts();
     #[cfg(not(windows))]
-    {
+    let memory = {
         std::thread::sleep(std::time::Duration::from_millis(800));
         [
             "stick|17179869184|5600|4800|CMK32GX5M2B5600C36",
@@ -104,13 +154,166 @@ pub fn gather_facts() -> String {
             "compression|True",
         ]
         .join("\n")
+            + "\n"
+    };
+    memory + &crate::fixes::facts()
+}
+
+/// Speed findings: power, graphics, screen, Game Bar, disk. Fixable ones
+/// come with a Fix button, and with Undo once fixed.
+fn performance(facts: &Facts) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let undo = |id: FixId| facts.undo.contains(&id).then_some(Action::Undo(id));
+    let fix = |id: FixId| Some(Action::Fix(id));
+
+    match facts.power.as_deref() {
+        Some("best") => findings.push(
+            Finding::new(Level::Good, "Power mode: Best performance", "Your PC can run at full speed.")
+                .with(undo(FixId::PowerMode)),
+        ),
+        Some("high") => findings.push(Finding::new(Level::Good, "Power plan: High performance", "Your PC can run at full speed.")),
+        Some("saver") => findings.push(
+            Finding::new(Level::Warning, "Power saver is on", "Your PC runs slower to save energy. Best performance lets games run at full speed.")
+                .with(fix(FixId::PowerMode)),
+        ),
+        Some(mode) => {
+            let (level, name) = match mode {
+                "better" => (Level::Info, "Better performance"),
+                "efficiency" => (Level::Warning, "Best power efficiency"),
+                _ => (Level::Warning, "Balanced"),
+            };
+            findings.push(
+                Finding::new(
+                    level,
+                    format!("Power mode: {name}"),
+                    "Windows holds back speed to save power. Best performance lets games run faster (fans may get louder).",
+                )
+                .with(fix(FixId::PowerMode)),
+            );
+        }
+        None => {}
     }
+    if facts.on_battery {
+        findings.push(Finding::new(Level::Info, "Running on battery", "Laptops slow down on battery. Plug in when you play."));
+    }
+
+    let several = facts.displays.len() > 1;
+    let mut offered_undo = false;
+    for (i, &(current, max)) in facts.displays.iter().enumerate() {
+        let screen = if several { format!("Screen {}", i + 1) } else { "Screen".to_string() };
+        if max >= 75 && current < max {
+            findings.push(
+                Finding::new(
+                    Level::Warning,
+                    format!("{screen} at {current} Hz, can do {max} Hz"),
+                    "A higher refresh rate makes games and scrolling smoother.",
+                )
+                .with(fix(FixId::RefreshRate)),
+            );
+        } else if max >= 75 {
+            let action = if offered_undo { None } else { undo(FixId::RefreshRate) };
+            offered_undo |= action.is_some();
+            findings.push(Finding::new(Level::Good, format!("{screen} at {current} Hz"), "Its fastest refresh rate.").with(action));
+        }
+    }
+
+    if facts.gpus.len() > 1 {
+        let gaming = facts
+            .gpus
+            .iter()
+            .find(|name| ["NVIDIA", "GeForce", "Radeon RX", "Arc"].iter().any(|brand| name.contains(brand)))
+            .cloned()
+            .unwrap_or_else(|| "gaming graphics card".to_string());
+        let missing: Vec<&str> = facts.games.iter().filter(|(_, on_gpu)| !on_gpu).map(|(name, _)| name.as_str()).collect();
+        if facts.games.is_empty() {
+            findings.push(Finding::new(
+                Level::Info,
+                "Two graphics chips",
+                format!("Play a game once, then check again to make sure games use the {gaming}."),
+            ));
+        } else if !missing.is_empty() {
+            let title = match missing.len() {
+                1 => format!("{} may use the built-in graphics", missing[0]),
+                n => format!("{n} games may use the built-in graphics"),
+            };
+            findings.push(
+                Finding::new(Level::Warning, title, format!("Set them to use the {gaming} for more FPS ({}).", missing.join(", ")))
+                    .with(fix(FixId::GamesOnGpu)),
+            );
+        } else {
+            let names: Vec<&str> = facts.games.iter().map(|(name, _)| name.as_str()).collect();
+            findings.push(
+                Finding::new(Level::Good, format!("Games use the {gaming}"), names.join(", ")).with(undo(FixId::GamesOnGpu)),
+            );
+        }
+    }
+
+    match facts.background_recording {
+        Some(true) => findings.push(
+            Finding::new(
+                Level::Warning,
+                "Game Bar records in the background",
+                "It keeps recording your games so you can save the last moments. That costs FPS.",
+            )
+            .with(fix(FixId::BackgroundRecording)),
+        ),
+        Some(false) => findings.push(
+            Finding::new(Level::Good, "Background recording is off", "Game Bar isn't recording your games.")
+                .with(undo(FixId::BackgroundRecording)),
+        ),
+        None => {}
+    }
+
+    match facts.game_mode {
+        Some(false) => findings.push(
+            Finding::new(Level::Warning, "Windows Game Mode is off", "It gives the game you're playing priority over background tasks.")
+                .with(fix(FixId::GameMode)),
+        ),
+        Some(true) => findings.push(
+            Finding::new(Level::Good, "Windows Game Mode is on", "Games get priority over background tasks.").with(undo(FixId::GameMode)),
+        ),
+        None => {}
+    }
+
+    match facts.gpu_scheduling {
+        Some(false) => findings.push(
+            Finding::new(
+                Level::Info,
+                "Hardware GPU scheduling is off",
+                "Can lower lag and raise FPS on newer graphics cards. Needs Admin mode and a restart.",
+            )
+            .with(fix(FixId::GpuScheduling)),
+        ),
+        Some(true) => findings.push(
+            Finding::new(Level::Good, "Hardware GPU scheduling is on", "Your graphics card manages its own work.")
+                .with(undo(FixId::GpuScheduling)),
+        ),
+        None => {}
+    }
+
+    if let Some((drive, free, total)) = &facts.disk {
+        let share = *free as f64 / (*total).max(1) as f64;
+        let storage = Some(Action::Open("ms-settings:storagesense".into()));
+        let title = format!("{} free on {drive}", format_size(*free));
+        if share < 0.10 || *free < 15 * GIB {
+            findings.push(
+                Finding::new(Level::Warning, format!("Only {title}"), "Windows and games slow down when the drive is nearly full. Free up space in Storage settings.")
+                    .with(storage),
+            );
+        } else if share < 0.15 {
+            findings.push(Finding::new(Level::Info, title, "Getting full. Keep at least 15% free so Windows stays quick.").with(storage));
+        } else {
+            findings.push(Finding::new(Level::Good, title, "Plenty of room."));
+        }
+    }
+
+    findings
 }
 
 /// Builds the findings from the raw facts and the current memory snapshot.
 pub fn evaluate(lines: &str, snap: &MemorySnapshot) -> Vec<Finding> {
     let facts = parse(lines);
-    let mut findings = Vec::new();
+    let mut findings = performance(&facts);
 
     // Amount of RAM.
     let total_gb = to_gb(snap.total);
@@ -269,6 +472,43 @@ mod tests {
         assert!(!speed.detail.contains("BIOS"));
         let stick = findings.iter().find(|f| f.title.starts_with("One memory stick")).unwrap();
         assert!(stick.detail.contains("M425R2GA3BB0-CWMOD (16.0 GB)"));
+    }
+
+    fn find<'a>(findings: &'a [Finding], title: &str) -> &'a Finding {
+        findings.iter().find(|f| f.title.starts_with(title)).unwrap_or_else(|| panic!("no {title:?} in {findings:?}"))
+    }
+
+    #[test]
+    fn offers_fixes_for_slow_settings() {
+        let lines = "power|balanced\ndisplay|\\\\.\\DISPLAY1|60|165\ngpu|AMD Radeon(TM) Graphics\ngpu|NVIDIA GeForce RTX 4050 Laptop GPU\n\
+            game|C:\\Riot Games\\VALORANT\\live\\VALORANT.exe|False\nrecording|True\ngamemode|False\nhags|False\ndisk|C:|8000000000|500000000000";
+        let findings = evaluate(lines, &snapshot(16, 8));
+        assert_eq!(find(&findings, "Power mode: Balanced").action, Some(Action::Fix(FixId::PowerMode)));
+        assert_eq!(find(&findings, "Screen at 60 Hz, can do 165 Hz").action, Some(Action::Fix(FixId::RefreshRate)));
+        let games = find(&findings, "VALORANT may use the built-in graphics");
+        assert!(games.detail.contains("NVIDIA GeForce RTX 4050"));
+        assert_eq!(find(&findings, "Game Bar records").action, Some(Action::Fix(FixId::BackgroundRecording)));
+        assert_eq!(find(&findings, "Windows Game Mode is off").action, Some(Action::Fix(FixId::GameMode)));
+        assert_eq!(find(&findings, "Hardware GPU scheduling is off").level, Level::Info);
+        let disk = find(&findings, "Only 7.5 GB free on C:");
+        assert_eq!(disk.action, Some(Action::Open("ms-settings:storagesense".into())));
+    }
+
+    #[test]
+    fn offers_undo_once_fixed() {
+        let lines = "power|best\nundo|power\ndisplay|A|165|165\ndisplay|B|144|144\nundo|refresh\nrecording|False\ngamemode|True";
+        let findings = evaluate(lines, &snapshot(16, 8));
+        assert_eq!(find(&findings, "Power mode: Best").action, Some(Action::Undo(FixId::PowerMode)));
+        assert_eq!(find(&findings, "Screen 1 at 165 Hz").action, Some(Action::Undo(FixId::RefreshRate)));
+        assert_eq!(find(&findings, "Screen 2 at 144 Hz").action, None);
+        assert_eq!(find(&findings, "Background recording is off").action, None);
+        assert_eq!(find(&findings, "Windows Game Mode is on").action, None);
+    }
+
+    #[test]
+    fn plain_60_hz_screens_and_single_gpus_say_nothing() {
+        let findings = evaluate("display|A|60|60\ngpu|Intel(R) UHD Graphics\ngame|x.exe|False", &snapshot(16, 8));
+        assert!(!findings.iter().any(|f| f.title.contains("Hz") || f.title.contains("graphics")), "{findings:?}");
     }
 
     #[test]

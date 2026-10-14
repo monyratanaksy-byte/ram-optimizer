@@ -6,7 +6,7 @@ use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW,
     RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
-    KEY_WRITE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ,
+    KEY_WRITE, REG_BINARY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
 use super::wide;
@@ -113,6 +113,15 @@ impl RegKey {
 
     pub fn set_binary(&self, name: &str, value: &[u8]) -> Result<(), String> {
         self.set(name, REG_BINARY, value)
+    }
+
+    pub fn get_dword(&self, name: &str) -> Option<u32> {
+        let data = self.get(name)?;
+        Some(u32::from_le_bytes(data.get(..4)?.try_into().ok()?))
+    }
+
+    pub fn set_dword(&self, name: &str, value: u32) -> Result<(), String> {
+        self.set(name, REG_DWORD, &value.to_le_bytes())
     }
 
     fn set(&self, name: &str, kind: u32, bytes: &[u8]) -> Result<(), String> {

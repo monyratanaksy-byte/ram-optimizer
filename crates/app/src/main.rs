@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use ram_core::auto::INTERVALS;
+use ram_core::fixes::Action;
 use ram_core::mock::MockSource;
 use ram_core::settings::{Settings, Theme};
 use ram_core::{MemorySource, GIB};
@@ -208,8 +209,11 @@ fn run(args: &Args) -> Result<(), slint::PlatformError> {
             }
             view::render(&ui, &mut state);
             if let Some(tray) = tray.borrow().as_ref() {
-                let tooltip = format!("RAM Optimizer · {:.0}% used", state.snap.used_ratio() * 100.0);
+                let percent = state.snap.used_ratio() * 100.0;
+                let tooltip = format!("RAM Optimizer · {percent:.0}% used");
                 tray.update(&tooltip, state.game.is_active());
+                let alert = state.snap.pressure() == ram_core::Pressure::High || state.game.is_active();
+                tray.show_percent(state.settings.tray_percent.then_some(percent.round() as u8), alert);
             }
             #[cfg(windows)]
             if instance.as_ref().is_some_and(|i| i.show_requested()) {
@@ -394,6 +398,22 @@ fn wire_settings(ui: &AppWindow, state: &Rc<RefCell<State>>, demo: bool) {
     {
         let ui_weak = ui.as_weak();
         let state = state.clone();
+        ui.on_finding_action(move |id| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            if let Some(action) = Action::parse(&id) {
+                state.run_actions(vec![action]);
+            }
+            view::render(&ui, &mut state);
+        });
+    }
+    ui.on_fix_all(bind(ui, state, |s| {
+        let fixes = s.fixable();
+        s.run_actions(fixes);
+    }));
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
         ui.on_set_startup(move |id, on| {
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut state = state.borrow_mut();
@@ -455,6 +475,7 @@ fn apply_settings_to_ui(ui: &AppWindow, settings: &Settings) {
     ui.set_auto_interval(interval as i32);
     ui.set_start_with_windows(settings.start_with_windows);
     ui.set_admin_mode(settings.admin_mode);
+    ui.set_tray_percent(settings.tray_percent);
     ui.set_alerts_enabled(settings.alerts);
     ui.set_auto_game_mode(settings.auto_game_mode);
     ui.global::<Palette>().set_theme(settings.theme.index());
@@ -470,6 +491,7 @@ fn read_settings_from_ui(ui: &AppWindow, settings: &mut Settings) {
     settings.start_with_windows = ui.get_start_with_windows();
     settings.alerts = ui.get_alerts_enabled();
     settings.auto_game_mode = ui.get_auto_game_mode();
+    settings.tray_percent = ui.get_tray_percent();
     settings.theme = Theme::from_index(ui.global::<Palette>().get_theme());
 }
 

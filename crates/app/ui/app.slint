@@ -58,6 +58,7 @@ export component AppWindow inherits Window {
     // Settings.
     in-out property <bool> start-with-windows: true;
     in-out property <bool> admin-mode: false;
+    in-out property <bool> tray-percent: true;
     in-out property <bool> alerts-enabled: true;
     in-out property <bool> auto-game-mode: true;
     in property <[GamingRow]> gaming-rows;
@@ -65,7 +66,9 @@ export component AppWindow inherits Window {
     in property <string> startup-note;
     in property <[FindingRow]> findings;
     in property <bool> checkup-running;
-    in property <string> checkup-summary: "Checks your RAM speed, memory sticks, page file and compression.";
+    in property <string> checkup-summary: "Checks your power mode, graphics, screen, disk and RAM.";
+    // Findings with a Fix button.
+    in property <int> fixable-count;
 
     callback close-app();
     callback minimize();
@@ -83,6 +86,9 @@ export component AppWindow inherits Window {
     callback set-startup(string, bool);
     callback toggle-gaming-close(string, bool);
     callback run-checkup();
+    // A check-up button (fix, undo or open), by id.
+    callback finding-action(string);
+    callback fix-all();
     // Redraw now instead of at the next tick (e.g. history range changed).
     callback refresh();
 
@@ -541,6 +547,16 @@ export component AppWindow inherits Window {
                     }
 
                     SettingRow {
+                        title: "RAM % in tray";
+                        detail: "Shows how full your RAM is on the tray icon";
+                        checked: root.tray-percent;
+                        toggled(on) => {
+                            root.tray-percent = on;
+                            root.settings-changed();
+                        }
+                    }
+
+                    SettingRow {
                         title: "Admin mode";
                         detail: "Lets game mode clear the cache too";
                         checked: root.admin-mode;
@@ -647,12 +663,28 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    if root.fixable-count > 1 : NeuButton {
+                        height: 36px;
+                        depth: 3px;
+                        text: root.checkup-running ? "Working…" : "Fix all (\{root.fixable-count})";
+                        font-size: 13px;
+                        clicked => {
+                            if (!root.checkup-running) {
+                                root.fix-all();
+                            }
+                        }
+                    }
+
                     Flickable {
                         height: min(findings-list.preferred-height, 250px);
                         content-height: findings-list.preferred-height;
                         findings-list := VerticalLayout {
                             spacing: 10px;
-                            for finding in root.findings : FindingRowView { finding: finding; }
+                            for finding in root.findings : FindingRowView {
+                                finding: finding;
+                                busy: root.checkup-running;
+                                act(id) => { root.finding-action(id); }
+                            }
                         }
                     }
                 }

@@ -223,6 +223,8 @@ fn render_settings(ui: &AppWindow, state: &mut State) {
             },
             title: f.title.as_str().into(),
             detail: f.detail.as_str().into(),
+            action: f.action.as_ref().map_or("", |a| a.label()).into(),
+            action_id: f.action.as_ref().map(|a| a.id()).unwrap_or_default().into(),
         })
         .collect();
     let warnings = state.findings.iter().filter(|f| f.level == Level::Warning).count();
@@ -238,6 +240,7 @@ fn render_settings(ui: &AppWindow, state: &mut State) {
     }
     sync_rows(&state.finding_rows, findings);
     ui.set_checkup_running(state.checkup_running());
+    ui.set_fixable_count(state.fixable().len() as i32);
 }
 
 /// Explains what auto-clear will do next; `true` means the setting needs attention.

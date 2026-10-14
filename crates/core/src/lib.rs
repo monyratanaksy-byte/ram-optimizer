@@ -7,6 +7,7 @@ pub mod alerts;
 pub mod auto;
 pub mod checkup;
 pub mod closing;
+pub mod fixes;
 pub mod game;
 pub mod history;
 pub mod limits;
