@@ -13,6 +13,8 @@ tray-icon = "0.24"
 # Auto-update: HTTPS downloads from GitHub Releases.
 ureq = { version = "3", features = ["json"] }
 serde_json = "1"
+# Native "choose a file or folder" dialogs for finding what locks a file.
+rfd = "0.15"
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.8"

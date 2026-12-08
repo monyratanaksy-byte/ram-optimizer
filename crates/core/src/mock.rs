@@ -3,7 +3,18 @@
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::{AppUsage, MemorySnapshot, MemorySource, StartupEntry, GIB, MIB};
+use crate::{
+    AppProcess, AppUsage, Locker, LockerSearch, MemorySnapshot, MemorySource, Priority, StartupEntry, GIB, MIB,
+};
+
+/// Demo apps that "hold" any file you check.
+const MOCK_LOCKERS: [&str; 2] = ["Discord", "Explorer"];
+
+/// A stable, made-up process ID for an app's `index`th process (from 1).
+fn mock_pid(app: &str, index: u32) -> u32 {
+    let seed = app.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
+    1000 + seed % 9000 + index * 4
+}
 
 const DRIFT_INTERVAL: Duration = Duration::from_millis(900);
 const PAGE_FILE: u64 = 8 * GIB;
@@ -19,7 +30,23 @@ struct MockApp {
     base: f64,
     /// What the app settles back to after a trim.
     natural: f64,
+    /// Typical CPU %, jittered like `base`.
+    cpu: f32,
+    /// Typical disk traffic in bytes per second, jittered too.
+    disk: f64,
 }
+
+/// What each demo app is like beyond its memory: window on screen, network
+/// connections, disk KB/s, and whether it has frozen ("Not responding").
+const DEMO_TRAITS: &[(&str, bool, u32, u64, bool)] = &[
+    ("Chrome", true, 38, 1_200, false),
+    ("Steam", false, 6, 40, false),
+    ("Discord", false, 4, 15, false),
+    ("Visual Studio Code", true, 3, 300, false),
+    ("Teams", true, 2, 5, true),
+    ("Spotify", false, 5, 80, false),
+    ("Explorer", true, 0, 2, false),
+];
 
 pub struct MockSource {
     total: u64,
@@ -42,28 +69,39 @@ impl Default for MockSource {
 
 impl MockSource {
     pub fn new() -> Self {
-        let app = |name: &str, mib: u64, idle_minutes: Option<u32>| MockApp {
-            usage: AppUsage {
-                name: name.to_string(),
-                bytes: mib * MIB,
-                idle_minutes,
-                foreground: false,
+        let app = |name: &str, mib: u64, idle_minutes: Option<u32>, cpu: f32, processes: u32| MockApp {
+            usage: {
+                let traits = DEMO_TRAITS.iter().find(|t| t.0 == name);
+                AppUsage {
+                    name: name.to_string(),
+                    bytes: mib * MIB,
+                    cpu,
+                    processes,
+                    idle_minutes,
+                    has_window: traits.is_none_or(|t| t.1),
+                    connections: traits.map_or(0, |t| t.2),
+                    disk_per_sec: traits.map_or(0, |t| t.3 * 1024),
+                    not_responding: traits.is_some_and(|t| t.4),
+                    ..Default::default()
+                }
             },
             base: (mib * MIB) as f64,
             natural: (mib * MIB) as f64,
+            cpu,
+            disk: DEMO_TRAITS.iter().find(|t| t.0 == name).map_or(0.0, |t| (t.3 * 1024) as f64),
         };
         Self {
             total: 32 * GIB,
             system: 9 * GIB,
             compressed: 620 * MIB,
             apps: vec![
-                app("Chrome", 2_150, None),
-                app("Steam", 940, Some(17)),
-                app("Discord", 860, Some(42)),
-                app("Visual Studio Code", 780, None),
-                app("Teams", 690, Some(128)),
-                app("Spotify", 410, Some(65)),
-                app("Explorer", 160, None),
+                app("Chrome", 2_150, None, 6.0, 23),
+                app("Steam", 940, Some(17), 0.4, 6),
+                app("Discord", 860, Some(42), 1.2, 7),
+                app("Visual Studio Code", 780, None, 3.5, 11),
+                app("Teams", 690, Some(128), 0.8, 5),
+                app("Spotify", 410, Some(65), 1.5, 4),
+                app("Explorer", 160, None, 0.3, 1),
             ],
             low_priority: HashSet::new(),
             foreground: None,
@@ -80,6 +118,7 @@ impl MockSource {
                 name: name.to_string(),
                 enabled,
                 app: app.map(str::to_string),
+                location: if name == "Spotify" { "Store app" } else { "Registry" }.to_string(),
             })
             .collect(),
             rng: 0x2545_F491_4F6C_DD1D,
@@ -124,6 +163,13 @@ impl MockSource {
             }
             app.base += (app.natural - app.base) * REGROW;
             app.usage.bytes = (app.base * (1.0 + jitter)) as u64;
+            if app.usage.paused {
+                app.usage.cpu = 0.0;
+                app.usage.disk_per_sec = 0;
+            } else {
+                app.usage.cpu = (app.cpu * (1.0 + jitter as f32 * 60.0)).max(0.0);
+                app.usage.disk_per_sec = (app.disk * (1.0 + jitter * 80.0)).max(0.0) as u64;
+            }
         }
     }
 }
@@ -207,6 +253,94 @@ impl MemorySource for MockSource {
 
     fn startup_entries(&mut self) -> Vec<StartupEntry> {
         self.startup.clone()
+    }
+
+    fn app_path(&mut self, app: &str) -> Option<String> {
+        self.apps
+            .iter()
+            .any(|a| a.usage.name == app)
+            .then(|| format!(r"C:\Program Files\{app}\{}.exe", app.to_lowercase().replace(' ', "")))
+    }
+
+    fn set_paused(&mut self, app: &str, paused: bool) -> Result<(), String> {
+        let index = self.index(app)?;
+        let usage = &mut self.apps[index].usage;
+        usage.paused = paused;
+        if paused {
+            usage.cpu = 0.0;
+            usage.disk_per_sec = 0;
+        }
+        Ok(())
+    }
+
+    fn set_priority(&mut self, app: &str, priority: Priority) -> Result<(), String> {
+        let index = self.index(app)?;
+        self.apps[index].usage.priority = priority;
+        Ok(())
+    }
+
+    /// The apps' CPU plus a little for Windows itself.
+    fn cpu_usage(&mut self) -> f32 {
+        let apps: f32 = self.apps.iter().map(|a| a.usage.cpu).sum();
+        let system = 3.0 + self.next_unit() as f32 * 4.0;
+        (apps + system).min(100.0)
+    }
+
+    fn run(&mut self, command: &str) -> Result<(), String> {
+        if command.trim().is_empty() {
+            return Err("Type a program, folder or website first".into());
+        }
+        Ok(())
+    }
+
+    /// Pretends Discord's and Explorer's main processes hold whatever you
+    /// ask about.
+    fn locker_search(&self) -> Option<LockerSearch> {
+        Some(|_paths| Ok(MOCK_LOCKERS.iter().map(|name| mock_pid(name, 1)).collect()))
+    }
+
+    fn locker(&mut self, pid: u32) -> Locker {
+        let names: Vec<String> = self.apps.iter().map(|a| a.usage.name.clone()).collect();
+        let app = names
+            .into_iter()
+            .find(|name| self.processes(name).iter().any(|p| p.pid == pid))
+            .unwrap_or_else(|| format!("Process {pid}"));
+        Locker { pid, restart: app == "Explorer", app }
+    }
+
+    fn end_process(&mut self, pid: u32) -> Result<String, String> {
+        let names: Vec<String> = self.apps.iter().map(|a| a.usage.name.clone()).collect();
+        for name in names {
+            if self.processes(&name).iter().any(|p| p.pid == pid) {
+                if name == "Explorer" {
+                    // Like the real shell: it comes straight back.
+                    return Ok("Restarted Explorer".into());
+                }
+                self.force_quit(&name)?;
+                return Ok(format!("Ended {name}"));
+            }
+        }
+        Err(format!("Process {pid} isn't running"))
+    }
+
+    /// Splits the app over its processes: the main one biggest, then smaller.
+    fn processes(&mut self, app: &str) -> Vec<AppProcess> {
+        let Some(app) = self.apps.iter().find(|a| a.usage.name == app) else {
+            return Vec::new();
+        };
+        let count = app.usage.processes.max(1);
+        // Weights 1, 1/2, 1/3...; normalized below.
+        let total_weight: f64 = (1..=count).map(|i| 1.0 / i as f64).sum();
+        (1..=count)
+            .map(|i| {
+                let share = 1.0 / i as f64 / total_weight;
+                AppProcess {
+                    pid: mock_pid(&app.usage.name, i),
+                    bytes: (app.usage.bytes as f64 * share) as u64,
+                    cpu: app.usage.cpu * share as f32,
+                }
+            })
+            .collect()
     }
 
     fn set_startup_enabled(&mut self, id: &str, enabled: bool) -> Result<(), String> {

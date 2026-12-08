@@ -4,7 +4,7 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
     RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
     KEY_WRITE, REG_BINARY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
@@ -36,6 +36,20 @@ impl RegKey {
         let path = wide(path);
         let status = unsafe { RegOpenKeyExW(root.handle(), path.as_ptr(), 0, KEY_READ, &mut key) };
         (status == ERROR_SUCCESS).then_some(Self(key))
+    }
+
+    /// Opens an existing key for writing.
+    pub fn open_writable(root: Root, path: &str) -> Option<Self> {
+        let mut key = null_mut();
+        let path = wide(path);
+        let status = unsafe { RegOpenKeyExW(root.handle(), path.as_ptr(), 0, KEY_READ | KEY_WRITE, &mut key) };
+        (status == ERROR_SUCCESS).then_some(Self(key))
+    }
+
+    /// Deletes a subkey and everything under it.
+    pub fn delete_tree(&self, subkey: &str) {
+        let subkey = wide(subkey);
+        unsafe { RegDeleteTreeW(self.0, subkey.as_ptr()) };
     }
 
     /// Opens for writing, creating the key if needed.
@@ -91,6 +105,34 @@ impl RegKey {
             values.push((String::from_utf16_lossy(&name[..name_len as usize]), data));
         }
         values
+    }
+
+    /// Names of the key's direct subkeys.
+    pub fn subkeys(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for index in 0.. {
+            let mut name = vec![0u16; 256];
+            let mut name_len = name.len() as u32;
+            let status = unsafe {
+                RegEnumKeyExW(
+                    self.0,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut name_len,
+                    null(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if status == ERROR_SUCCESS {
+                names.push(String::from_utf16_lossy(&name[..name_len as usize]));
+            }
+        }
+        names
     }
 
     pub fn get(&self, name: &str) -> Option<Vec<u8>> {

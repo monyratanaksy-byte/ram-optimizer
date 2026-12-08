@@ -30,8 +30,6 @@ export struct AppRow {
     name: string,
     letter: string,
     size: string,
-    // Size relative to the largest app, 0..1.
-    share: float,
     idle: string,
     // Growth warning such as "+66 MB/min"; empty when the app is steady.
     growth: string,
@@ -45,6 +43,106 @@ export struct AppRow {
     // Slider start (the limit, or a suggestion) and end, in tenths of a GB.
     limit-tenths: int,
     limit-max: int,
+    // Second line: CPU, process count, startup.
+    detail: string,
+    // The app just exited; the row stays a few seconds, dimmed.
+    gone: bool,
+    // The app's own icon, when it has one; otherwise `letter` is shown.
+    icon: image,
+    has-icon: bool,
+}
+
+// An app's round badge: its own icon, or its first letter.
+export component AppBadge inherits Rectangle {
+    in property <string> letter;
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <length> size: 36px;
+    in property <bool> sunk;
+
+    width: root.size;
+    height: root.size;
+
+    Raised {
+        width: root.size;
+        height: root.size;
+        radius: root.size / 2;
+        depth: root.sunk ? 1px : 3px;
+        if root.has-icon : Image {
+            width: root.size * 0.6;
+            height: root.size * 0.6;
+            source: root.icon;
+            image-fit: contain;
+        }
+        if !root.has-icon : Text { text: root.letter; font-size: root.size * 0.39; color: Palette.ink; }
+    }
+}
+
+// A live chart: one value over time, filled under the line, with the
+// selected app's share drawn over it. Rust draws the paths in pixels on the
+// plot's exact size (`view::CHART`), so nothing is stretched.
+export component LiveChart inherits Rectangle {
+    in property <string> title;
+    in property <string> value;
+    in property <string> line;
+    in property <string> area;
+    // The selected app's part, and its name; empty when none is selected.
+    in property <string> overlay;
+    in property <string> overlay-label;
+    in property <string> scale;
+    in property <length> plot-width: 300px;
+    in property <length> plot-height: 40px;
+
+    height: 96px;
+
+    Inset { width: root.width; height: root.height; radius: 22px; depth: 6px; }
+
+    Text { x: 18px; y: 11px; text: root.title; font-size: 11px; color: Palette.ink-soft; }
+    Text { x: 18px; y: 25px; text: root.value; font-size: 17px; color: Palette.ink; }
+    Text {
+        x: root.width - self.width - 18px;
+        y: 11px;
+        text: root.overlay-label != "" ? root.overlay-label : root.scale;
+        font-size: 11px;
+        color: root.overlay-label != "" ? Palette.accent : Palette.ink-faint;
+    }
+
+    plot := Rectangle {
+        x: (root.width - root.plot-width) / 2;
+        y: root.height - root.plot-height - 8px;
+        width: root.plot-width;
+        height: root.plot-height;
+
+        Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-width: parent.width / 1px;
+            viewbox-height: parent.height / 1px;
+            commands: root.area;
+            fill: Palette.ink.transparentize(0.9);
+            stroke: transparent;
+        }
+        Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-width: parent.width / 1px;
+            viewbox-height: parent.height / 1px;
+            commands: root.line;
+            fill: transparent;
+            stroke: Palette.ink-soft;
+            stroke-width: 1.5px;
+        }
+        if root.overlay != "" : Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-width: parent.width / 1px;
+            viewbox-height: parent.height / 1px;
+            commands: root.overlay;
+            fill: Palette.accent.transparentize(0.75);
+            stroke: Palette.accent;
+            stroke-width: 1.5px;
+        }
+    }
 }
 
 component Light inherits Rectangle {
@@ -439,26 +537,38 @@ export component AppRowView inherits Rectangle {
     callback save-limit();
     callback remove-limit();
     callback cancel-limit();
+    // The row itself was clicked: show the app in the task manager.
+    callback picked();
 
-    property <string> chip: root.app.closing ? "closing…"
+    property <string> chip: root.app.gone ? "closed"
+        : root.app.closing ? "closing…"
         : root.app.growth != "" ? root.app.growth
         : root.app.limit != "" ? root.app.limit
         : root.app.idle;
     property <bool> chip-warn: !root.app.closing && root.app.growth != "";
 
     height: 46px;
+    opacity: root.app.gone ? 0.45 : 1;
+    animate opacity { duration: 300ms; }
+
+    // Under the layout, so the buttons still get their own clicks.
+    pick := TouchArea {
+        enabled: !root.app.gone && !root.confirming && !root.editing-limit;
+        accessible-role: button;
+        accessible-label: "Show " + root.app.name + " in the task manager";
+        accessible-action-default => { root.picked(); }
+        clicked => { root.picked(); }
+    }
 
     HorizontalLayout {
         spacing: 12px;
 
         VerticalLayout {
             alignment: center;
-            Raised {
-                width: 36px;
-                height: 36px;
-                radius: 18px;
-                depth: 3px;
-                Text { text: root.app.letter; font-size: 14px; color: Palette.ink; }
+            AppBadge {
+                letter: root.app.letter;
+                icon: root.app.icon;
+                has-icon: root.app.has-icon;
             }
         }
 
@@ -470,12 +580,12 @@ export component AppRowView inherits Rectangle {
                 horizontal-stretch: 1;
                 spacing: 2px;
                 Text {
-                    text: "Close " + root.app.name + "?";
+                    text: "End " + root.app.name + "?";
                     font-size: 13px;
                     color: Palette.ink;
                     overflow: elide;
                 }
-                Text { text: "Unsaved work may be lost"; font-size: 10px; color: Palette.ink-soft; overflow: elide; }
+                Text { text: "Unsaved work is lost"; font-size: 10px; color: Palette.ink-soft; overflow: elide; }
             }
 
             VerticalLayout {
@@ -494,10 +604,10 @@ export component AppRowView inherits Rectangle {
                 NeuButton {
                     height: 30px;
                     depth: 3px;
-                    text: "Close";
+                    text: "End";
                     font-size: 12px;
                     warn: true;
-                    label: "Close " + root.app.name;
+                    label: "End " + root.app.name;
                     clicked => { root.confirm-close(); }
                 }
             }
@@ -573,7 +683,7 @@ export component AppRowView inherits Rectangle {
 
             VerticalLayout {
                 alignment: center;
-                spacing: 7px;
+                spacing: 3px;
                 horizontal-stretch: 1;
 
                 HorizontalLayout {
@@ -593,35 +703,24 @@ export component AppRowView inherits Rectangle {
                         Chip { text: root.chip; warn: root.chip-warn; }
                     }
                     Rectangle { horizontal-stretch: 1; }
-                }
-
-                Rectangle {
-                    height: 4px;
-                    border-radius: 2px;
-                    background: Palette.track;
-                    Rectangle {
-                        x: 0;
-                        width: parent.width * root.app.share;
-                        height: 4px;
-                        border-radius: 2px;
-                        background: Palette.ink-soft;
-                        animate width { duration: 500ms; easing: ease-out; }
+                    Text {
+                        text: root.app.size;
+                        font-size: 13px;
+                        color: Palette.ink;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
                     }
                 }
-            }
 
-            VerticalLayout {
-                alignment: center;
                 Text {
-                    text: root.app.size;
-                    min-width: 52px;
-                    font-size: 13px;
-                    color: Palette.ink;
-                    horizontal-alignment: right;
+                    text: root.app.detail;
+                    font-size: 11px;
+                    color: Palette.ink-soft;
+                    overflow: elide;
                 }
             }
 
-            if root.app.can-force : VerticalLayout {
+            if root.app.can-force && !root.app.gone : VerticalLayout {
                 alignment: center;
                 NeuButton {
                     height: 30px;
@@ -634,7 +733,7 @@ export component AppRowView inherits Rectangle {
                 }
             }
 
-            VerticalLayout {
+            if !root.app.gone : VerticalLayout {
                 alignment: center;
                 NeuButton {
                     width: 32px;
@@ -648,7 +747,7 @@ export component AppRowView inherits Rectangle {
                 }
             }
 
-            if !root.app.can-force : VerticalLayout {
+            if !root.app.can-force && !root.app.gone : VerticalLayout {
                 alignment: center;
                 NeuButton {
                     width: 32px;
@@ -656,7 +755,7 @@ export component AppRowView inherits Rectangle {
                     depth: 3px;
                     icon: Icons.close;
                     icon-size: 13px;
-                    label: "Close " + root.app.name;
+                    label: "End " + root.app.name;
                     clicked => { root.ask-close(); }
                 }
             }

@@ -77,16 +77,91 @@ pub enum Pressure {
 }
 
 /// One app, with all of its processes grouped together.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AppUsage {
     pub name: String,
     pub bytes: u64,
+    /// Share of the whole PC's CPU since the previous scan, 0 to 100.
+    pub cpu: f32,
+    /// How many processes the app runs.
+    pub processes: u32,
     /// Minutes since the app was last in the foreground, once it has been in
     /// the background long enough to count as idle; `None` otherwise.
     pub idle_minutes: Option<u32>,
     /// The app the user is currently using.
     pub foreground: bool,
+    /// Bytes read from and written to disk per second since the previous scan.
+    pub disk_per_sec: u64,
+    /// Open network connections (established TCP): it's talking to the internet.
+    pub connections: u32,
+    /// Has a window on screen. Apps without one run in the background.
+    pub has_window: bool,
+    /// One of its windows has stopped responding (Windows' "Not responding").
+    pub not_responding: bool,
+    /// Paused by RAM Optimizer: it uses no CPU until resumed.
+    pub paused: bool,
+    pub priority: Priority,
 }
+
+/// How much CPU time Windows gives an app when the PC is busy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Priority {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+/// An app's icon: 8-bit RGBA pixels, row by row from the top.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Icon {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Icon {
+    /// From Windows' BGRA bitmap bytes. Old icons have no alpha channel at
+    /// all (every alpha byte 0), so those are made opaque.
+    pub fn from_bgra(width: u32, height: u32, mut pixels: Vec<u8>) -> Option<Self> {
+        if width == 0 || height == 0 || pixels.len() != (width * height * 4) as usize {
+            return None;
+        }
+        let has_alpha = pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+            if !has_alpha {
+                pixel[3] = 255;
+            }
+        }
+        Some(Self { width, height, rgba: pixels })
+    }
+}
+
+/// One process of an app.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppProcess {
+    pub pid: u32,
+    pub bytes: u64,
+    /// Share of the whole PC's CPU, 0 to 100.
+    pub cpu: f32,
+}
+
+/// A process holding a file open, so it can't be deleted or moved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Locker {
+    pub pid: u32,
+    /// App name, matching [`AppUsage::name`] where possible.
+    pub app: String,
+    /// It's the Windows shell (File Explorer): it can't just be ended, since
+    /// it runs the taskbar, but restarting it lets go of the file.
+    pub restart: bool,
+}
+
+/// Finds the IDs of processes holding any of these files or folders open.
+/// A plain function, so it can run on a background thread: a big folder
+/// takes a while.
+pub type LockerSearch = fn(&[String]) -> Result<Vec<u32>, String>;
 
 /// A program set to launch when Windows starts.
 #[derive(Clone, Debug, PartialEq)]
@@ -97,6 +172,8 @@ pub struct StartupEntry {
     pub enabled: bool,
     /// The app it launches, matching [`AppUsage::name`], to show its RAM use.
     pub app: Option<String>,
+    /// Where Windows keeps it, in a few words: "Registry", "Startup folder"...
+    pub location: String,
 }
 
 pub trait MemorySource {
@@ -130,6 +207,48 @@ pub trait MemorySource {
     }
     fn startup_entries(&mut self) -> Vec<StartupEntry> {
         Vec::new()
+    }
+    /// The app's own icon, if it has one.
+    fn icon(&mut self, _app: &str) -> Option<Icon> {
+        None
+    }
+    /// The app's processes from the latest scan, largest first.
+    fn processes(&mut self, _app: &str) -> Vec<AppProcess> {
+        Vec::new()
+    }
+    /// Pauses (suspends) every process of the app, or resumes them. A paused
+    /// app keeps its memory and work but uses no CPU.
+    fn set_paused(&mut self, _app: &str, _paused: bool) -> Result<(), String> {
+        Err("Pausing apps only works on Windows".into())
+    }
+    fn set_priority(&mut self, _app: &str, _priority: Priority) -> Result<(), String> {
+        Err("Changing priority only works on Windows".into())
+    }
+    /// The whole PC's CPU use since the previous call, 0 to 100.
+    fn cpu_usage(&mut self) -> f32 {
+        0.0
+    }
+    /// Opens a program, folder, document or website, like Windows' Run box.
+    fn run(&mut self, _command: &str) -> Result<(), String> {
+        Err("Running programs only works on Windows".into())
+    }
+    /// Full path of the app's executable.
+    fn app_path(&mut self, _app: &str) -> Option<String> {
+        None
+    }
+    /// How to find processes holding files open: the reason Windows says
+    /// "the file is open in another program". `None` where unsupported.
+    fn locker_search(&self) -> Option<LockerSearch> {
+        None
+    }
+    /// Names a process the search found.
+    fn locker(&mut self, pid: u32) -> Locker {
+        Locker { pid, app: format!("Process {pid}"), restart: false }
+    }
+    /// Ends one process, not the whole app (File Explorer is restarted
+    /// instead). Returns what happened, for the status line.
+    fn end_process(&mut self, _pid: u32) -> Result<String, String> {
+        Err("Ending a process only works on Windows".into())
     }
     /// Turns a startup entry on or off the same way Task Manager does.
     fn set_startup_enabled(&mut self, _id: &str, _enabled: bool) -> Result<(), String> {
@@ -198,6 +317,16 @@ mod tests {
             committed: 0,
             commit_limit: 0,
         }
+    }
+
+    #[test]
+    fn icons_turn_bgra_into_rgba() {
+        let icon = Icon::from_bgra(1, 1, vec![1, 2, 3, 200]).unwrap();
+        assert_eq!(icon.rgba, vec![3, 2, 1, 200]);
+        // No alpha anywhere: an old-style icon, shown opaque.
+        let old = Icon::from_bgra(1, 1, vec![1, 2, 3, 0]).unwrap();
+        assert_eq!(old.rgba, vec![3, 2, 1, 255]);
+        assert!(Icon::from_bgra(2, 2, vec![0; 4]).is_none());
     }
 
     #[test]

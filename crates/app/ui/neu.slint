@@ -22,6 +22,10 @@ export global Palette {
     out property <color> seg-cached: dark ? #5B5E66 : #A9ACB3;
     out property <color> track: dark ? #3A3C42 : #D2D4D9;
     out property <color> good: dark ? #7CC796 : #3E8A55;
+    // One color per line in the per-app RAM graph, matched by a dot on its row.
+    out property <[color]> series: dark
+        ? [#7FA7D6, #E6A04A, #7CC796, #C192CB, #E58C8F]
+        : [#4F7CAC, #D98A2B, #3E8A55, #9B5DA5, #C2555A];
 
     // Pressed-in wells: edge color, then progressively lighter copies.
     out property <color> inset-edge: dark ? #1C1D21 : #C3C6CC;
@@ -36,6 +40,33 @@ export global Palette {
     out property <color> etch-light: dark ? #FFFFFF0D : #FFFFFFB3;
 }
 
+// The big cards' drop shadow, drawn as stacked see-through rounded layers
+// instead of a blur. A blurred shadow is re-rendered whenever the card's size
+// changes, which made every frame of the card animations redo a large blur;
+// these layers are plain fills, so a card can resize at full frame rate.
+// Matches the old `drop-shadow-offset-y: 10px; drop-shadow-blur: 26px`.
+export component SoftShadow inherits Rectangle {
+    // The card's corner radius.
+    in property <length> radius;
+    // 0 hides the shadow, 1 is full; lets a card lift off gradually.
+    in property <float> strength: 1;
+
+    // Many thin layers so the falloff reads as a smooth gradient, not rings.
+    property <int> layers: 16;
+    property <length> step: 1.6px;
+
+    for i in root.layers : Rectangle {
+        // Each layer a little bigger and further down than the last; where
+        // they overlap the shadow is darkest, so it fades out at the edges.
+        x: -(i + 1) * root.step;
+        y: -(i + 1) * root.step + 10px * root.strength;
+        width: root.width + 2 * (i + 1) * root.step;
+        height: root.height + 2 * (i + 1) * root.step;
+        border-radius: root.radius + (i + 1) * root.step;
+        background: Palette.card-shadow.transparentize(1 - root.strength / root.layers);
+    }
+}
+
 // SVG path data on a 24x24 grid.
 export global Icons {
     out property <string> list: "M4 7 H20 M4 12 H20 M4 17 H13";
@@ -47,6 +78,13 @@ export global Icons {
     out property <string> sweep: "M20 12 A8 8 0 1 1 17.66 6.34 M20 3.5 V8.5 H15";
     // An arrow stopped by a bar: a ceiling on memory.
     out property <string> cap: "M5 5 H19 M12 20 V9.5 M8 13.5 L12 9.5 L16 13.5";
+    // Two arrows pointing out to opposite corners: open bigger.
+    out property <string> expand: "M14 4 H20 V10 M20 4 L13.5 10.5 M10 20 H4 V14 M4 20 L10.5 13.5";
+    // A folder outline: show where a file lives.
+    out property <string> folder: "M3.5 7 A1.5 1.5 0 0 1 5 5.5 H9.5 L11.5 7.5 H19 A1.5 1.5 0 0 1 20.5 9 V17.5 A1.5 1.5 0 0 1 19 19 H5 A1.5 1.5 0 0 1 3.5 17.5 Z";
+    // A play triangle in a box: start something.
+    out property <string> run: "M4 6 A2 2 0 0 1 6 4 H18 A2 2 0 0 1 20 6 V18 A2 2 0 0 1 18 20 H6 A2 2 0 0 1 4 18 Z M10 9 L15 12 L10 15 Z";
+    out property <string> search: "M10.5 17 A6.5 6.5 0 1 1 10.5 4 A6.5 6.5 0 1 1 10.5 17 M15.5 15.5 L20 20";
 }
 
 // A surface lifted off the page: dark shadow bottom-right, light shadow top-left.

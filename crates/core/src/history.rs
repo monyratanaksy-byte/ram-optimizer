@@ -134,6 +134,7 @@ mod tests {
             bytes,
             idle_minutes: None,
             foreground: false,
+            ..Default::default()
         }
     }
 

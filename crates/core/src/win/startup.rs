@@ -4,6 +4,9 @@
 //! one off doesn't delete it: Windows keeps an on/off flag per entry under
 //! `Explorer\StartupApproved`, which is what Task Manager writes too, so
 //! changes show up there and are fully reversible.
+//!
+//! Microsoft Store apps (Spotify, Teams, WhatsApp...) register "startup
+//! tasks" instead, each with a `State` value under `SystemAppData`.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,6 +17,16 @@ use super::registry::{string_value, RegKey, Root};
 use crate::StartupEntry;
 
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
+/// One subkey per Store app package, with one subkey per startup task.
+const STORE_TASKS: &str =
+    r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData";
+const STORE_TAG: &str = "store";
+
+/// Store startup task states.
+const TASK_OFF_BY_USER: u32 = 0;
+const TASK_ON: u32 = 2;
+const TASK_OFF_BY_POLICY: u32 = 3;
+const TASK_ON_BY_POLICY: u32 = 4;
 
 struct Location {
     tag: &'static str,
@@ -105,15 +118,69 @@ pub fn entries() -> Vec<StartupEntry> {
                 enabled: is_enabled(&value_name),
                 app: app_name(&exe),
                 name: display,
+                location: match (location.run_key, location.root) {
+                    (Some(_), Root::CurrentUser) => "Registry",
+                    (Some(_), Root::LocalMachine) => "Registry, all users",
+                    (None, Root::CurrentUser) => "Startup folder",
+                    (None, Root::LocalMachine) => "Startup folder, all users",
+                }
+                .to_string(),
             });
         }
     }
+    entries.extend(store_entries());
     entries.sort_by_key(|e| e.name.to_lowercase());
     entries
 }
 
+fn store_entries() -> Vec<StartupEntry> {
+    let Some(root) = RegKey::open(Root::CurrentUser, STORE_TASKS) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for package in root.subkeys() {
+        let Some(package_key) = RegKey::open(Root::CurrentUser, &format!(r"{STORE_TASKS}\{package}")) else {
+            continue;
+        };
+        for task in package_key.subkeys() {
+            let path = format!(r"{STORE_TASKS}\{package}\{task}");
+            let Some(state) = RegKey::open(Root::CurrentUser, &path).and_then(|key| key.get_dword("State")) else {
+                continue;
+            };
+            let name = store_app_name(&package);
+            entries.push(StartupEntry {
+                id: format!("{STORE_TAG}|{package}\\{task}"),
+                enabled: matches!(state, TASK_ON | TASK_ON_BY_POLICY),
+                app: Some(name.clone()),
+                name,
+                location: "Store app".to_string(),
+            });
+        }
+    }
+    entries
+}
+
+/// "SpotifyAB.SpotifyMusic_zpdnekdrzrea0" becomes "SpotifyMusic".
+fn store_app_name(package: &str) -> String {
+    let family = package.split('_').next().unwrap_or(package);
+    family.rsplit('.').next().unwrap_or(family).to_string()
+}
+
+fn set_store_enabled(task: &str, enabled: bool) -> Result<(), String> {
+    let key = RegKey::create(Root::CurrentUser, &format!(r"{STORE_TASKS}\{task}"))?;
+    if matches!(key.get_dword("State"), Some(TASK_OFF_BY_POLICY | TASK_ON_BY_POLICY)) {
+        return Err("Your organization controls this startup app".into());
+    }
+    // "Off by user" rather than plain "off": the app can't switch itself
+    // back on without asking you, same as turning it off in Settings.
+    key.set_dword("State", if enabled { TASK_ON } else { TASK_OFF_BY_USER })
+}
+
 pub fn set_enabled(id: &str, enabled: bool) -> Result<(), String> {
     let (tag, value_name) = id.split_once('|').ok_or("Unknown startup entry")?;
+    if tag == STORE_TAG {
+        return set_store_enabled(value_name, enabled);
+    }
     let location = LOCATIONS
         .iter()
         .find(|l| l.tag == tag)
@@ -178,6 +245,12 @@ fn filetime_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_store_apps() {
+        assert_eq!(store_app_name("SpotifyAB.SpotifyMusic_zpdnekdrzrea0"), "SpotifyMusic");
+        assert_eq!(store_app_name("MSTeams_8wekyb3d8bbwe"), "MSTeams");
+    }
 
     #[test]
     fn finds_the_executable() {

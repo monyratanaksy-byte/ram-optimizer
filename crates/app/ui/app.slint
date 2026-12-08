@@ -1,11 +1,13 @@
-import { Palette, Icons, NeuButton } from "neu.slint";
+import { Palette, Icons, NeuButton, SoftShadow } from "neu.slint";
 import {
     AppRow, AppRowView, AutoButton, Chip, FindingRow, FindingRowView, GamingRow, GamingRowView,
     IconButton, LegendItem, NeuSlider, NeuToggle, Segmented, SettingRow, Sparkline, StartupRow,
     StartupRowView, TrafficLights, UsageBar
 } from "widgets.slint";
 
-export { AppRow, FindingRow, GamingRow, Palette, StartupRow }
+import { AppDetailsCard, LockerRow, ProcessRow, StartupItem, TaskManager, TaskManagerCard, TaskRow } from "taskmanager.slint";
+
+export { AppRow, FindingRow, GamingRow, LockerRow, Palette, ProcessRow, StartupItem, StartupRow, TaskManager, TaskRow }
 
 // Frameless, transparent window: the rounded card is the whole app. The card
 // is compact by default; each toolbar button slides open its own panel.
@@ -35,6 +37,9 @@ export component AppWindow inherits Window {
 
     // Top apps.
     in property <[AppRow]> apps;
+    callback open-task-manager();
+    // The task manager card is open next to this one, in the same window.
+    in-out property <bool> task-manager-open;
     in property <string> app-count;
 
     // History: 0 = last minute, 1 = last hour, 2 = last 24 hours.
@@ -109,6 +114,11 @@ export component AppWindow inherits Window {
     property <int> limit-draft-max;
 
     function toggle-panel(p: int) {
+        // The Top apps panel is out as the task manager: fold it back in.
+        if (p == 1 && root.task-manager-open) {
+            root.task-manager-open = false;
+            return;
+        }
         if (root.panel == p) {
             root.panel = 0;
         } else {
@@ -122,31 +132,111 @@ export component AppWindow inherits Window {
     property <length> margin-top: 14px;
     property <length> margin-bottom: 36px;
     // Room for the tallest panel; the window holds this size while animating.
-    property <length> max-panel: 370px;
+    property <length> max-panel: 400px;
 
     property <length> target-h: root.panel != 0 ? top.preferred-height + panel-area.preferred-height : top.preferred-height;
     property <length> card-h: root.target-h;
-    animate card-h { duration: 320ms; easing: ease-in-out; }
+    // Same spring as the task manager, so the main card closing up after the
+    // cut-out Top apps panel moves as one piece with it.
+    animate card-h { duration: 420ms; easing: spring(0); }
     property <bool> animating: root.card-h - root.target-h > 0.5px || root.target-h - root.card-h > 0.5px;
     // Resizing the OS window every frame stutters, so the window jumps to a
     // size that fits the whole animation and settles once the card is done.
     property <length> window-card-h: root.animating ? max(root.target-h, top.preferred-height + root.max-panel) : root.target-h;
 
-    width: root.card-width + 2 * root.margin-x;
-    height: root.window-card-h + root.margin-top + root.margin-bottom;
+    // The task manager card: right of the main card in the same see-through
+    // window, or alone when opened from Explorer's right-click menu.
+    // Wide enough for a full-height list beside a column of charts and details.
+    property <length> task-width: 940px;
+    // A fixed height: tied to the animated main card it would re-lay-out
+    // the task manager on every frame of the cut-out animation.
+    property <length> task-min-height: 680px;
+    property <length> task-height: root.task-min-height;
+    property <length> card-gap: 14px;
+    property <bool> show-main: !TaskManager.standalone;
+    // Opening the task manager is a container transform (Material motion):
+    // the Top apps panel is cut out of the main card, which closes up above
+    // it, and that same piece morphs into the task manager card. Its old
+    // contents fade out early, the new ones fade in once it's mostly grown.
+    // Closing plays it backwards and the piece slots back into the card.
+    // The window resizes only before opening and after closing.
+    //
+    // 0: the panel, still part of the main card; 1: the task manager.
+    property <float> expand: root.task-manager-open ? 1 : 0;
+    // A critically damped spring (no bounce), like Apple's fluid interfaces:
+    // it answers the click at once, settles softly, and reverses smoothly
+    // from wherever it is if clicked again mid-way.
+    animate expand { duration: 600ms; easing: spring(0); }
+    property <float> progress: TaskManager.standalone ? 1 : root.expand;
+    property <bool> show-task: root.task-manager-open || root.expand > 0.001 || TaskManager.standalone;
+
+    // The three overlapping phases, each 0 to 1.
+    // Cut: the piece gets its own corners and shadow, and a gap opens.
+    property <float> cut: clamp(root.progress / 0.2, 0, 1);
+    // Morph: position and size travel to the task manager's.
+    property <float> morph: clamp((root.progress - 0.1) / 0.9, 0, 1);
+    // Arc motion (Material): sideways first, then up, so the piece curves
+    // around the main card instead of cutting across its toolbar. Width
+    // follows the sideways move, height the upward one.
+    property <float> sideways: 1 - (1 - root.morph) * (1 - root.morph);
+    property <float> upward: root.morph * root.morph;
+    // Crossfade, overlapping so the piece is never blank: Top apps out over
+    // the first 30%, task manager in from 25% to 75%.
+    property <float> fade-out: 1 - clamp(root.progress / 0.3, 0, 1);
+    property <float> fade-in: clamp((root.progress - 0.25) / 0.5, 0, 1);
+
+    // The Top apps panel inside the main card (below its toolbar)...
+    property <length> panel-x: root.margin-x;
+    property <length> panel-y: root.margin-top + top.height;
+    property <length> panel-h: panel-area.preferred-height;
+    // ...cut loose, a card-gap below where the main card now ends...
+    property <length> cut-y: root.panel-y + root.card-gap * root.cut;
+    // ...and where it lands.
+    property <length> land-x: root.margin-x + (root.show-main ? root.card-width + root.card-gap : 0);
+    property <length> land-y: root.margin-top;
+
+    // The panel leaves with the piece, and comes back as the piece returns.
+    changed task-manager-open => {
+        if (TaskManager.standalone) {
+            return;
+        }
+        if (root.task-manager-open) {
+            root.panel = 0;
+        } else {
+            root.shown-panel = 1;
+            root.panel = 1;
+        }
+    }
+
+    width: (root.show-main ? root.card-width : 0) + (root.show-task ? root.task-width : 0)
+        + (root.show-main && root.show-task ? root.card-gap : 0) + 2 * root.margin-x;
+    // Sized from `window-card-h`, not the animated card height, so the OS
+    // window isn't resized on every frame of a panel animation.
+    height: max(
+        max(root.show-main ? root.window-card-h : 0, root.show-task ? max(root.window-card-h, root.task-min-height) : 0)
+            + root.margin-top + root.margin-bottom,
+        // Room for the cut-out panel where it starts, a gap below the card.
+        root.show-task && !TaskManager.standalone ? root.panel-y + root.panel-h + root.card-gap + root.margin-bottom : 0);
+
+    SoftShadow {
+        x: root.margin-x;
+        y: root.margin-top;
+        width: root.card-width;
+        height: root.card-h;
+        radius: 30px;
+        visible: root.show-main;
+    }
 
     Rectangle {
         x: root.margin-x;
         y: root.margin-top;
         width: root.card-width;
         height: root.card-h;
+        visible: root.show-main;
         background: Palette.bg;
         border-radius: 30px;
         border-width: 1px;
         border-color: Palette.card-rim;
-        drop-shadow-offset-y: 10px;
-        drop-shadow-blur: 26px;
-        drop-shadow-color: Palette.card-shadow;
         clip: true;
 
         // Drag the window from any empty part of the card.
@@ -349,10 +439,22 @@ export component AppWindow inherits Window {
                     Text { text: "Top apps"; font-size: 13px; color: Palette.ink; }
                     Rectangle { horizontal-stretch: 1; }
                     Text { text: root.app-count; font-size: 11px; color: Palette.ink-soft; vertical-alignment: center; }
+                    Rectangle { width: 6px; }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            icon: Icons.expand;
+                            label: "Open the task manager";
+                            clicked => {
+                                root.task-manager-open = true;
+                                root.open-task-manager();
+                            }
+                        }
+                    }
                 }
 
                 Flickable {
-                    height: min(root.apps.length, 4) * 54px;
+                    height: min(root.apps.length, 6) * 54px;
                     content-height: root.apps.length * 54px;
 
                     VerticalLayout {
@@ -377,6 +479,13 @@ export component AppWindow inherits Window {
                                 root.quit-app(app.name);
                             }
                             force-quit => { root.force-quit-app(app.name); }
+                            // Opens the task manager on this app's details.
+                            picked => {
+                                TaskManager.selected = app.name;
+                                TaskManager.tab = 0;
+                                root.task-manager-open = true;
+                                root.open-task-manager();
+                            }
                             edit-limit => {
                                 root.confirming-app = "";
                                 root.limit-draft = app.limit-tenths;
@@ -687,6 +796,68 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // The selected app's details: a card under the main card, filling the
+    // space the cut-out Top apps panel left, its bottom level with the task
+    // manager's. Rises into place as the task manager lands.
+    if root.show-task && root.show-main && root.fade-in > 0 : AppDetailsCard {
+        x: root.margin-x;
+        y: root.margin-top + root.card-h + root.card-gap + 24px * (1 - root.fade-in);
+        width: root.card-width;
+        height: max(0px, root.margin-top + root.task-height - (root.margin-top + root.card-h + root.card-gap));
+        opacity: root.fade-in;
+    }
+
+    // Last, so the piece is drawn over the main card while it's cut out.
+    if root.show-task : TaskManagerCard {
+        x: root.panel-x + (root.land-x - root.panel-x) * root.sideways;
+        y: root.cut-y + (root.land-y - root.cut-y) * root.upward;
+        width: root.card-width + (root.task-width - root.card-width) * root.sideways;
+        height: root.panel-h + (root.task-height - root.panel-h) * root.upward;
+        radius: 22px * root.cut + 8px * root.morph;
+        lift: root.cut;
+        reveal: root.fade-in;
+        // Contents are laid out once at the final size and revealed as the
+        // card grows, never re-laid-out per frame (the classic cause of jank).
+        content-width: root.task-width;
+        content-height: root.task-height;
+
+        // The Top apps panel as it looked in the main card, pinned to the
+        // piece's top left and clipped by it as it grows, fading out.
+        if root.fade-out > 0 && !TaskManager.standalone : VerticalLayout {
+            x: 0;
+            y: 0;
+            width: root.card-width;
+            height: root.panel-h;
+            opacity: root.fade-out;
+            padding-left: 18px;
+            padding-right: 18px;
+            padding-top: 20px;
+            padding-bottom: 18px;
+            spacing: 4px;
+
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                Text { text: "Top apps"; font-size: 13px; color: Palette.ink; }
+                Rectangle { horizontal-stretch: 1; }
+                Text { text: root.app-count; font-size: 11px; color: Palette.ink-soft; vertical-alignment: center; }
+                Rectangle { width: 30px; }
+            }
+            Rectangle {
+                height: min(root.apps.length, 6) * 54px;
+                clip: true;
+                VerticalLayout {
+                    alignment: start;
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    padding-top: 4px;
+                    spacing: 8px;
+                    for app in root.apps : AppRowView { app: app; }
                 }
             }
         }

@@ -7,12 +7,15 @@
 //!   (RAM only that app uses), like Task Manager.
 //! - System processes and services are never listed or touched.
 
+mod activity;
 pub mod autostart;
 mod checkup;
 pub mod instance;
 pub(crate) mod perf;
 pub mod registry;
+pub mod shell_menu;
 mod startup;
+mod unlock;
 
 pub use checkup::facts as checkup_facts;
 
@@ -24,10 +27,11 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_NOT_ALL_ASSIGNED, HANDLE, HWND, INVALID_HANDLE_VALUE,
-    LPARAM, LUID, RECT,
+    FILETIME, LPARAM, LUID, RECT,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, MonitorFromWindow, ReleaseDC, BITMAP,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW, TokenElevation,
@@ -49,26 +53,36 @@ use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessInformation, OpenProcess, OpenProcessToken,
+    GetCurrentProcess, GetProcessInformation, GetProcessIoCounters, GetProcessTimes, OpenProcess,
+    SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, IO_COUNTERS,
+    NORMAL_PRIORITY_CLASS, PROCESS_SUSPEND_RESUME, OpenProcessToken,
     ProcessMemoryPriority, QueryFullProcessImageNameW, SetProcessInformation,
     SetProcessWorkingSetSize, WaitForSingleObject, PROCESS_SYNCHRONIZE,
     TerminateProcess, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW, MEMORY_PRIORITY_NORMAL,
     PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
     PROCESS_SET_QUOTA, PROCESS_TERMINATE,
 };
-use windows_sys::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
+use windows_sys::Win32::UI::Shell::{
+    SHGetFileInfoW, SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, SHFILEINFOW, SHGFI_ICON,
+    SHGFI_LARGEICON,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindow, GetWindowRect, GetWindowThreadProcessId,
+    DestroyIcon, EnumWindows, GetForegroundWindow, GetIconInfo, GetWindow, GetWindowRect,
+    GetWindowThreadProcessId, HICON, ICONINFO,
     IsWindowVisible, PostMessageW, GW_OWNER, SW_SHOWNORMAL, WM_CLOSE,
 };
 
 use crate::limits::{Change, Limiter, ProcessUsage};
-use crate::{AppUsage, MemorySnapshot, MemorySource, StartupEntry, MIB};
+use crate::{
+    AppProcess, AppUsage, Icon, Locker, LockerSearch, MemorySnapshot, MemorySource, Priority, StartupEntry, MIB,
+};
 
 /// Background this long before an app counts as idle.
 const IDLE_AFTER: Duration = Duration::from_secs(3 * 60);
 /// Apps smaller than this aren't worth listing.
 const MIN_APP_BYTES: u64 = 25 * MIB;
+/// A listed app stays listed until it drops under this.
+const KEEP_APP_BYTES: u64 = 15 * MIB;
 
 /// `NtSetSystemInformation` class and command for purging the standby list.
 const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
@@ -77,6 +91,9 @@ const MEMORY_PURGE_STANDBY_LIST: i32 = 4;
 #[link(name = "ntdll")]
 extern "system" {
     fn NtSetSystemInformation(class: i32, info: *mut c_void, length: u32) -> i32;
+    // What System Informer and Process Explorer use to pause a process.
+    fn NtSuspendProcess(process: HANDLE) -> i32;
+    fn NtResumeProcess(process: HANDLE) -> i32;
 }
 
 /// Lowercase executable names (without `.exe`) that are part of Windows
@@ -208,6 +225,24 @@ pub struct WindowsSource {
     /// Game executables already saved for the check-up.
     remembered_games: HashSet<String>,
     free_counter: Option<FreeCounter>,
+    /// Session of each process seen; session 0 is Windows services.
+    sessions: HashMap<u32, Option<u32>>,
+    /// Total CPU time of each process at the latest scan.
+    cpu_times: HashMap<u32, u64>,
+    last_scan: Option<Instant>,
+    /// Apps shown in the latest scan.
+    listed: HashSet<String>,
+    /// CPU share of each process at the latest scan.
+    process_cpu: HashMap<u32, f32>,
+    /// Total bytes each process had read and written at the latest scan.
+    io_totals: HashMap<u32, u64>,
+    /// Apps we paused, resumed on exit so nothing stays frozen.
+    paused: HashSet<String>,
+    /// Priorities we changed, put back to normal on exit.
+    priorities: HashMap<String, Priority>,
+    system_cpu: activity::SystemCpu,
+    /// Logical processors, to turn CPU time into a share of the whole PC.
+    cpus: u32,
 }
 
 impl Default for WindowsSource {
@@ -234,6 +269,16 @@ impl WindowsSource {
             running: HashSet::new(),
             remembered_games: HashSet::new(),
             free_counter: FreeCounter::new(),
+            sessions: HashMap::new(),
+            cpu_times: HashMap::new(),
+            last_scan: None,
+            listed: HashSet::new(),
+            process_cpu: HashMap::new(),
+            io_totals: HashMap::new(),
+            paused: HashSet::new(),
+            priorities: HashMap::new(),
+            system_cpu: activity::SystemCpu::default(),
+            cpus: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
         }
     }
 
@@ -291,23 +336,52 @@ impl MemorySource for WindowsSource {
         let now = Instant::now();
         let foreground_pid = foreground_pid();
         let mut totals: HashMap<String, u64> = HashMap::new();
+        // CPU ticks used since the previous scan, per app.
+        let mut cpu_used: HashMap<String, u64> = HashMap::new();
+        let mut cpu_times = HashMap::new();
+        let mut pid_cpu_used: HashMap<u32, u64> = HashMap::new();
+        let mut io_used: HashMap<String, u64> = HashMap::new();
+        let mut io_totals = HashMap::new();
+        let windows = activity::window_states();
+        let connections = activity::connections();
+        let mut activity: HashMap<String, (bool, bool, u32)> = HashMap::new();
         let mut foreground_app = None;
         self.groups.clear();
         self.memory.clear();
         self.running.clear();
+        let processes = list_processes();
+        // Forget processes that exited, so a reused ID is looked up again.
+        self.sessions.retain(|pid, _| processes.iter().any(|p| p.pid == *pid));
 
-        for process in list_processes() {
+        for process in processes {
             if process.exe.eq_ignore_ascii_case("Memory Compression") {
                 self.compressed = process_memory(process.pid).map_or(0, |m| m.working_set);
                 continue;
             }
-            if process.pid <= 4 || process.pid == self.own_pid || session_of(process.pid) == Some(0) {
+            // A process never changes session, so ask Windows only once.
+            let session = *self.sessions.entry(process.pid).or_insert_with(|| session_of(process.pid));
+            if process.pid <= 4 || process.pid == self.own_pid || session == Some(0) {
                 continue;
             }
             let Some(name) = app_name(&process.exe) else { continue };
             self.running.insert(name.clone());
-            let Some(memory) = process_memory(process.pid) else { continue };
+            let Some((memory, cpu, io)) = process_stats(process.pid) else { continue };
+            if let Some(&before) = self.io_totals.get(&process.pid) {
+                *io_used.entry(name.clone()).or_default() += io.saturating_sub(before);
+            }
+            io_totals.insert(process.pid, io);
+            let window = windows.get(&process.pid).copied().unwrap_or_default();
+            let entry = activity.entry(name.clone()).or_default();
+            entry.0 |= window.has_window;
+            entry.1 |= window.hung;
+            entry.2 += connections.get(&process.pid).copied().unwrap_or(0);
             *totals.entry(name.clone()).or_default() += memory.private;
+            if let Some(&before) = self.cpu_times.get(&process.pid) {
+                let used = cpu.saturating_sub(before);
+                *cpu_used.entry(name.clone()).or_default() += used;
+                pid_cpu_used.insert(process.pid, used);
+            }
+            cpu_times.insert(process.pid, cpu);
             if Some(process.pid) == foreground_pid {
                 foreground_app = Some(name.clone());
             }
@@ -318,22 +392,50 @@ impl MemorySource for WindowsSource {
         if let Some(name) = &foreground_app {
             self.last_foreground.insert(name.clone(), now);
         }
+        self.cpu_times = cpu_times;
+        self.io_totals = io_totals;
+        let elapsed = self.last_scan.replace(now).map(|at| now.duration_since(at).as_secs_f64());
+        // CPU time available since the last scan, across all logical CPUs.
+        let elapsed_ticks = elapsed.map_or(0.0, |secs| secs * 10_000_000.0 * self.cpus as f64);
+        let per_second = |bytes: u64| elapsed.filter(|&s| s > 0.0).map_or(0, |s| (bytes as f64 / s) as u64);
+        let share = |used: u64| {
+            if elapsed_ticks > 0.0 {
+                (used as f64 / elapsed_ticks * 100.0).min(100.0) as f32
+            } else {
+                0.0
+            }
+        };
+        self.process_cpu = pid_cpu_used.into_iter().map(|(pid, used)| (pid, share(used))).collect();
+        // Listed apps stay listed until they get clearly smaller, so an app
+        // hovering around the cutoff doesn't flicker in and out.
+        let listed = std::mem::take(&mut self.listed);
         let mut apps: Vec<AppUsage> = totals
             .into_iter()
-            .filter(|(_, bytes)| *bytes >= MIN_APP_BYTES)
+            .filter(|(name, bytes)| *bytes >= MIN_APP_BYTES || (listed.contains(name) && *bytes >= KEEP_APP_BYTES))
             .map(|(name, bytes)| {
                 let foreground = foreground_app.as_deref() == Some(name.as_str());
                 let since = self.last_foreground.get(&name).copied().unwrap_or(self.started);
                 let background_for = now.duration_since(since);
                 let idle = !foreground && background_for >= IDLE_AFTER;
+                let cpu = cpu_used.get(&name).map_or(0.0, |&used| share(used));
+                let (has_window, not_responding, connections) = activity.get(&name).copied().unwrap_or_default();
                 AppUsage {
+                    disk_per_sec: per_second(io_used.get(&name).copied().unwrap_or(0)),
+                    connections,
+                    has_window,
+                    not_responding,
+                    paused: self.paused.contains(&name),
+                    priority: self.priorities.get(&name).copied().unwrap_or_default(),
                     idle_minutes: idle.then_some((background_for.as_secs() / 60) as u32),
                     foreground,
+                    cpu,
+                    processes: self.groups.get(&name).map_or(0, |pids| pids.len() as u32),
                     name,
                     bytes,
                 }
             })
             .collect();
+        self.listed = apps.iter().map(|a| a.name.clone()).collect();
         apps.sort_by_key(|a| std::cmp::Reverse(a.bytes));
         apps
     }
@@ -411,6 +513,12 @@ impl MemorySource for WindowsSource {
         for (pid, original) in self.lowered.drain() {
             set_memory_priority(pid, original);
         }
+        for app in self.paused.clone() {
+            let _ = self.set_paused(&app, false);
+        }
+        for app in self.priorities.keys().cloned().collect::<Vec<_>>() {
+            let _ = self.set_priority(&app, Priority::Normal);
+        }
         self.limiters.clear();
         for pid in self.capped.keys().copied().collect::<Vec<_>>() {
             self.clear_limit(pid);
@@ -487,6 +595,142 @@ impl MemorySource for WindowsSource {
 
     fn startup_entries(&mut self) -> Vec<StartupEntry> {
         startup::entries()
+    }
+
+    fn app_path(&mut self, app: &str) -> Option<String> {
+        self.pids(app).ok()?.into_iter().find_map(process_path)
+    }
+
+    fn set_paused(&mut self, app: &str, paused: bool) -> Result<(), String> {
+        refuse_protected(app)?;
+        let changed = self
+            .pids(app)?
+            .into_iter()
+            .filter(|&pid| {
+                let Some(process) = Handle::open_process(PROCESS_SUSPEND_RESUME, pid) else {
+                    return false;
+                };
+                let status = unsafe { if paused { NtSuspendProcess(process.0) } else { NtResumeProcess(process.0) } };
+                status >= 0
+            })
+            .count();
+        if changed == 0 {
+            return Err(format!("Windows didn't allow {} {app}", if paused { "pausing" } else { "resuming" }));
+        }
+        if paused {
+            self.paused.insert(app.to_string());
+        } else {
+            self.paused.remove(app);
+        }
+        Ok(())
+    }
+
+    fn set_priority(&mut self, app: &str, priority: Priority) -> Result<(), String> {
+        // Below/above normal rather than idle/high: enough to matter, never
+        // enough to starve the rest of the PC.
+        let class = match priority {
+            Priority::Low => BELOW_NORMAL_PRIORITY_CLASS,
+            Priority::Normal => NORMAL_PRIORITY_CLASS,
+            Priority::High => ABOVE_NORMAL_PRIORITY_CLASS,
+        };
+        let changed = self
+            .pids(app)?
+            .into_iter()
+            .filter(|&pid| {
+                let Some(process) = Handle::open_process(PROCESS_SET_INFORMATION, pid) else {
+                    return false;
+                };
+                unsafe { SetPriorityClass(process.0, class) != 0 }
+            })
+            .count();
+        if changed == 0 {
+            return Err(format!("Windows didn't allow changing {app}'s priority"));
+        }
+        if priority == Priority::Normal {
+            self.priorities.remove(app);
+        } else {
+            self.priorities.insert(app.to_string(), priority);
+        }
+        Ok(())
+    }
+
+    fn cpu_usage(&mut self) -> f32 {
+        self.system_cpu.sample()
+    }
+
+    fn run(&mut self, command: &str) -> Result<(), String> {
+        let command = command.trim();
+        if command.is_empty() {
+            return Err("Type a program, folder or website first".into());
+        }
+        // Try it whole (paths with spaces, websites), then as "program args".
+        let open = |file: &str, params: &str| {
+            let (verb, file, params) = (wide("open"), wide(file), wide(params));
+            let result = unsafe {
+                ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), null(), SW_SHOWNORMAL)
+            };
+            result as isize > 32
+        };
+        let ran = open(command, "")
+            || command.split_once(' ').is_some_and(|(program, args)| open(program, args.trim()));
+        if ran {
+            Ok(())
+        } else {
+            Err(format!("Windows couldn't find \"{command}\""))
+        }
+    }
+
+    fn locker_search(&self) -> Option<LockerSearch> {
+        Some(unlock::locking_pids)
+    }
+
+    fn locker(&mut self, pid: u32) -> Locker {
+        let app = self.app_of(pid).unwrap_or_else(|| format!("Process {pid}"));
+        Locker { pid, restart: NEVER_CLOSE.contains(&app.as_str()), app }
+    }
+
+    fn end_process(&mut self, pid: u32) -> Result<String, String> {
+        if pid == self.own_pid {
+            return Err("That's RAM Optimizer itself".into());
+        }
+        let name = self.app_of(pid);
+        let process = Handle::open_process(PROCESS_TERMINATE, pid)
+            .ok_or_else(|| format!("Windows didn't allow ending process {pid}. Admin mode may help."))?;
+        if unsafe { TerminateProcess(process.0, 1) } == 0 {
+            return Err(format!("Windows didn't allow ending process {pid}"));
+        }
+        match name {
+            // The shell runs the taskbar: start it again right away. Windows
+            // restarts it by itself too, so failing here isn't fatal.
+            Some(name) if NEVER_CLOSE.contains(&name.as_str()) => {
+                let _ = std::process::Command::new("explorer.exe").spawn();
+                Ok(format!("Restarted {name}"))
+            }
+            Some(name) => Ok(format!("Ended {name} (process {pid})")),
+            None => Ok(format!("Ended process {pid}")),
+        }
+    }
+
+    fn icon(&mut self, app: &str) -> Option<Icon> {
+        // The first process that has a path; helpers often share the main exe.
+        let path = self.pids(app).ok()?.into_iter().find_map(process_path)?;
+        exe_icon(&path)
+    }
+
+    fn processes(&mut self, app: &str) -> Vec<AppProcess> {
+        let mut processes: Vec<AppProcess> = self
+            .groups
+            .get(app)
+            .into_iter()
+            .flatten()
+            .map(|&pid| AppProcess {
+                pid,
+                bytes: self.memory.get(&pid).map_or(0, |m| m.private),
+                cpu: self.process_cpu.get(&pid).copied().unwrap_or(0.0),
+            })
+            .collect();
+        processes.sort_by_key(|p| std::cmp::Reverse(p.bytes));
+        processes
     }
 
     fn set_startup_enabled(&mut self, id: &str, enabled: bool) -> Result<(), String> {
@@ -586,6 +830,19 @@ impl WindowsSource {
         }
     }
 
+    /// The app a process belongs to: the name the app list uses where
+    /// possible, so icons match.
+    fn app_of(&self, pid: u32) -> Option<String> {
+        self.groups
+            .iter()
+            .find(|(_, pids)| pids.contains(&pid))
+            .map(|(name, _)| name.clone())
+            .or_else(|| {
+                let path = process_path(pid)?;
+                app_name(&std::path::Path::new(&path).file_name()?.to_string_lossy())
+            })
+    }
+
     fn pids(&self, app: &str) -> Result<Vec<u32>, String> {
         self.groups
             .get(app)
@@ -676,6 +933,68 @@ fn quote_arg(arg: &str) -> String {
 }
 
 /// Full path of a process's executable.
+/// The icon Explorer shows for an executable, 32x32.
+fn exe_icon(path: &str) -> Option<Icon> {
+    let path = wide(path);
+    let mut info: SHFILEINFOW = unsafe { zeroed() };
+    let found = unsafe {
+        SHGetFileInfoW(path.as_ptr(), 0, &mut info, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON)
+    };
+    if found == 0 || info.hIcon.is_null() {
+        return None;
+    }
+    let icon = icon_pixels(info.hIcon);
+    unsafe { DestroyIcon(info.hIcon) };
+    icon
+}
+
+fn icon_pixels(icon: HICON) -> Option<Icon> {
+    let mut parts: ICONINFO = unsafe { zeroed() };
+    if unsafe { GetIconInfo(icon, &mut parts) } == 0 {
+        return None;
+    }
+    let pixels = (!parts.hbmColor.is_null()).then(|| unsafe {
+        let mut bitmap: BITMAP = zeroed();
+        GetObjectW(parts.hbmColor, size_of::<BITMAP>() as i32, &mut bitmap as *mut BITMAP as *mut c_void);
+        let (width, height) = (bitmap.bmWidth, bitmap.bmHeight);
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let mut header: BITMAPINFO = zeroed();
+        header.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        header.bmiHeader.biWidth = width;
+        header.bmiHeader.biHeight = -height; // negative: rows top to bottom
+        header.bmiHeader.biPlanes = 1;
+        header.bmiHeader.biBitCount = 32;
+        header.bmiHeader.biCompression = BI_RGB;
+        let mut buffer = vec![0u8; (width * height * 4) as usize];
+        let screen = GetDC(null_mut());
+        let lines = GetDIBits(
+            screen,
+            parts.hbmColor,
+            0,
+            height as u32,
+            buffer.as_mut_ptr() as *mut c_void,
+            &mut header,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(null_mut(), screen);
+        if lines == 0 {
+            return None;
+        }
+        Icon::from_bgra(width as u32, height as u32, buffer)
+    });
+    unsafe {
+        if !parts.hbmColor.is_null() {
+            DeleteObject(parts.hbmColor);
+        }
+        if !parts.hbmMask.is_null() {
+            DeleteObject(parts.hbmMask);
+        }
+    }
+    pixels.flatten()
+}
+
 fn process_path(pid: u32) -> Option<String> {
     let process = Handle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid)?;
     let mut buffer = vec![0u16; 1024];
@@ -774,6 +1093,29 @@ struct ProcessMemory {
 
 fn process_memory(pid: u32) -> Option<ProcessMemory> {
     let process = Handle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid)?;
+    memory_of(&process)
+}
+
+/// Memory, total CPU time (100 ns ticks) and total bytes read and written of
+/// a process, with one handle.
+fn process_stats(pid: u32) -> Option<(ProcessMemory, u64, u64)> {
+    let process = Handle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid)?;
+    let memory = memory_of(&process)?;
+    let mut times = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [created, exited, kernel, user] = &mut times;
+    let ok = unsafe { GetProcessTimes(process.0, created, exited, kernel, user) } != 0;
+    let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    let cpu = if ok { ticks(kernel) + ticks(user) } else { 0 };
+    let mut io: IO_COUNTERS = unsafe { zeroed() };
+    let io = if unsafe { GetProcessIoCounters(process.0, &mut io) } != 0 {
+        io.ReadTransferCount + io.WriteTransferCount
+    } else {
+        0
+    };
+    Some((memory, cpu, io))
+}
+
+fn memory_of(process: &Handle) -> Option<ProcessMemory> {
     let mut counters = MemoryCountersEx2 {
         cb: size_of::<MemoryCountersEx2>() as u32,
         ..Default::default()

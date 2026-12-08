@@ -56,7 +56,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            auto_clear: true,
+            auto_clear: false,
             auto_threshold: 80,
             auto_interval: 300,
             start_with_windows: true,
@@ -201,7 +201,8 @@ mod tests {
         let settings = Settings::parse("auto_threshold=nonsense\nunknown=1\nalerts=false");
         assert_eq!(settings.auto_threshold, 80);
         assert!(!settings.alerts);
-        assert!(settings.auto_clear);
+        // Off by default: trimming makes apps reload from disk when you switch back.
+        assert!(!settings.auto_clear);
     }
 
     #[test]

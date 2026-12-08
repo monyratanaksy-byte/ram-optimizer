@@ -92,6 +92,7 @@ mod tests {
             bytes: 500 * MIB,
             idle_minutes: None,
             foreground: false,
+            ..Default::default()
         }
     }
 

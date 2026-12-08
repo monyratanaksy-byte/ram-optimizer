@@ -15,7 +15,7 @@ use ram_core::auto::INTERVALS;
 use ram_core::fixes::Action;
 use ram_core::mock::MockSource;
 use ram_core::settings::{Settings, Theme};
-use ram_core::{MemorySource, GIB};
+use ram_core::{MemorySource, Priority, GIB};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, ModelRc, SharedString};
 
@@ -47,6 +47,9 @@ struct Args {
     /// Quit the running copy and stop starting with Windows (uninstaller).
     #[cfg_attr(not(windows), allow(dead_code))]
     uninstall: bool,
+    /// From Explorer's "What's using this?": show only the task manager's
+    /// unlock tab for this path, next to whatever copy is already running.
+    unlock: Option<String>,
 }
 
 impl Args {
@@ -63,6 +66,7 @@ impl Args {
             updated: has("--updated"),
             quit: has("--quit"),
             uninstall: has("--uninstall"),
+            unlock: std::env::args().skip_while(|arg| arg != "--unlock").nth(1),
         }
     }
 }
@@ -72,7 +76,7 @@ fn main() {
     let args = Args::parse();
 
     #[cfg(windows)]
-    if !args.demo {
+    if !args.demo && args.unlock.is_none() {
         use ram_core::win::instance::SingleInstance;
         if args.quit || args.uninstall {
             // The running copy restores every app it changed on the way out.
@@ -80,6 +84,9 @@ fn main() {
             if args.uninstall {
                 if let Err(err) = ram_core::win::autostart::set_enabled(false, false) {
                     log_error(&format!("removing start with Windows: {err}"));
+                }
+                if let Err(err) = ram_core::win::shell_menu::set_enabled(false) {
+                    log_error(&format!("removing the right-click menu: {err}"));
                 }
             }
             // The installer ends the old copy itself when this fails.
@@ -121,9 +128,12 @@ fn run(args: &Args) -> Result<(), slint::PlatformError> {
         .select()?;
 
     let (source, demo) = memory_source(args.demo);
+    // Opened from Explorer's right-click menu: just the unlock tab, no tray,
+    // no automatic features (the copy in the tray keeps doing those).
+    let standalone = args.unlock.is_some();
     #[cfg(windows)]
-    let instance = if demo { None } else { ram_core::win::instance::SingleInstance::claim() };
-    if !demo {
+    let instance = if demo || standalone { None } else { ram_core::win::instance::SingleInstance::claim() };
+    if !demo && !standalone {
         notify::init();
     }
     if args.updated {
@@ -131,7 +141,7 @@ fn run(args: &Args) -> Result<(), slint::PlatformError> {
     }
     let (update_sender, updates) = std::sync::mpsc::channel();
     // Only real Windows builds update; a Mac build must never fetch the .exe.
-    let updater = if cfg!(windows) && !demo {
+    let updater = if cfg!(windows) && !demo && !standalone {
         update::start(update_sender)
     } else {
         update::Updater::disabled()
@@ -151,7 +161,7 @@ fn run(args: &Args) -> Result<(), slint::PlatformError> {
     ui.set_title_text(format!("RAM Optimizer v{}{mode}", update::CURRENT_VERSION).into());
     let updates_note = if cfg!(windows) && !demo { " · updates automatically" } else { "" };
     ui.set_version_text(format!("Version {}{updates_note}", update::CURRENT_VERSION).into());
-    if !demo {
+    if !demo && !standalone {
         set_autostart(settings.start_with_windows, settings.admin_mode);
         #[cfg(windows)]
         ram_core::win::sync_installed_version(update::CURRENT_VERSION);
@@ -170,8 +180,23 @@ fn run(args: &Args) -> Result<(), slint::PlatformError> {
     // Shown once, the first time the window hides to the tray.
     let tray_hint_shown = Rc::new(Cell::new(false));
 
+    let task_manager = ui.global::<TaskManager>();
+    {
+        let state = state.borrow();
+        task_manager.set_rows(ModelRc::from(state.task_rows.clone()));
+        task_manager.set_processes(ModelRc::from(state.process_rows.clone()));
+        task_manager.set_startup(ModelRc::from(state.startup_items.clone()));
+        task_manager.set_lockers(ModelRc::from(state.locker_rows.clone()));
+    }
+    task_manager.set_standalone(standalone);
+    task_manager.set_elevated(cfg!(windows) && !demo && is_elevated());
+    task_manager.set_unlock_menu_available(cfg!(windows) && !demo);
+    #[cfg(windows)]
+    task_manager.set_unlock_menu(!demo && ram_core::win::shell_menu::is_enabled());
+
     wire_window(&ui, &state, &tray, &tray_hint_shown);
     wire_actions(&ui, &state);
+    let _unlock_watch = wire_task_manager(&ui, &state);
     wire_settings(&ui, &state, demo);
 
     {
@@ -192,6 +217,11 @@ fn run(args: &Args) -> Result<(), slint::PlatformError> {
         refresh.start(slint::TimerMode::Repeated, REFRESH_INTERVAL, move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut state = state.borrow_mut();
+            if standalone {
+                state.poll(true);
+                view::render_task_manager(&ui, &mut state);
+                return;
+            }
             if let Ok(update) = updates.try_recv() {
                 ready_update = Some(update);
             }
@@ -208,6 +238,9 @@ fn run(args: &Args) -> Result<(), slint::PlatformError> {
                 state.set_status(alert.title);
             }
             view::render(&ui, &mut state);
+            if ui.get_task_manager_open() && ui.window().is_visible() {
+                view::render_task_manager(&ui, &mut state);
+            }
             if let Some(tray) = tray.borrow().as_ref() {
                 let percent = state.snap.used_ratio() * 100.0;
                 let tooltip = format!("RAM Optimizer · {percent:.0}% used");
@@ -227,7 +260,7 @@ fn run(args: &Args) -> Result<(), slint::PlatformError> {
     }
 
     // The tray icon has to be created once the event loop runs (macOS).
-    {
+    if !standalone {
         let tray = tray.clone();
         slint::Timer::single_shot(Duration::ZERO, move || match Tray::new() {
             Ok(created) => *tray.borrow_mut() = Some(created),
@@ -263,7 +296,15 @@ fn run(args: &Args) -> Result<(), slint::PlatformError> {
         });
     }
 
-    if !args.startup {
+    if let Some(path) = &args.unlock {
+        let task_manager = ui.global::<TaskManager>();
+        task_manager.set_tab(2);
+        task_manager.set_unlock_path(path.as_str().into());
+        let mut state = state.borrow_mut();
+        state.find_lockers(vec![path.clone()]);
+        view::render_task_manager(&ui, &mut state);
+        ui.show()?;
+    } else if !args.startup {
         ui.show()?;
     }
     let result = slint::run_event_loop_until_quit();
@@ -317,6 +358,301 @@ fn wire_window(
             }
         });
     }
+}
+
+/// Something a task manager button does to the state.
+type TaskAction = dyn Fn(&mut State, &AppWindow);
+
+/// How often to check on a running "what's using this file?" search.
+const UNLOCK_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The task manager card, drawn in the main window next to the main card.
+/// Returns the timer that picks up background file searches; keep it alive.
+fn wire_task_manager(ui: &AppWindow, state: &Rc<RefCell<State>>) -> slint::Timer {
+    let task_manager = ui.global::<TaskManager>();
+
+    let unlock_watch = slint::Timer::default();
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        unlock_watch.start(slint::TimerMode::Repeated, UNLOCK_POLL_INTERVAL, move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            if state.unlock_busy() && state.poll_unlock() {
+                view::render_task_manager(&ui, &mut state);
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        // The card's button already flipped `task-manager-open`.
+        ui.on_open_task_manager(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if !ui.get_task_manager_open() {
+                return;
+            }
+            {
+                let mut state = state.borrow_mut();
+                state.refresh_startup();
+                view::render_task_manager(&ui, &mut state);
+            }
+            // The window grows to the right; keep it on screen. Done now,
+            // before the card flies out, so nothing jumps mid-animation.
+            keep_on_screen(&ui);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        task_manager.on_close_window(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if ui.global::<TaskManager>().get_standalone() {
+                let _ = slint::quit_event_loop();
+            } else {
+                ui.set_task_manager_open(false);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        task_manager.on_minimize_window(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.window().set_minimized(true);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        task_manager.on_start_drag(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.window().with_winit_window(|window| {
+                    let _ = window.drag_window();
+                });
+            }
+        });
+    }
+
+    // Every action re-reads memory and redraws both cards.
+    let act = |action: Box<TaskAction>| {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut state = state.borrow_mut();
+            action(&mut state, &ui);
+            view::render(&ui, &mut state);
+            view::render_task_manager(&ui, &mut state);
+        }
+    };
+
+    task_manager.on_changed(act(Box::new(|_, _| {})));
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        task_manager.on_end_app(move |name| {
+            state.borrow_mut().close(&name);
+            redraw();
+        });
+    }
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        task_manager.on_end_process(move |pid| {
+            state.borrow_mut().end_process(pid as u32);
+            redraw();
+        });
+    }
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        task_manager.on_open_location(move |name| {
+            {
+                let mut state = state.borrow_mut();
+                match state.source.app_path(&name) {
+                    Some(path) => {
+                        if let Err(err) = reveal_in_file_manager(&path) {
+                            state.set_status(err);
+                        }
+                    }
+                    None => state.set_status(format!("Can't tell where {name} is installed")),
+                }
+            }
+            redraw();
+        });
+    }
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        task_manager.on_search_online(move |name| {
+            {
+                let mut state = state.borrow_mut();
+                // The exe name finds better answers than the display name.
+                let term = state
+                    .source
+                    .app_path(&name)
+                    .and_then(|p| std::path::Path::new(&p).file_name().map(|f| f.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| name.to_string());
+                let url = format!("https://duckduckgo.com/?q={}", url_encode(&format!("what is {term}")));
+                if let Err(err) = open_url(&url) {
+                    state.set_status(err);
+                }
+            }
+            redraw();
+        });
+    }
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        task_manager.on_set_startup(move |id, on| {
+            state.borrow_mut().set_startup(&id, on);
+            redraw();
+        });
+    }
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        task_manager.on_open_startup_settings(move || {
+            {
+                let mut state = state.borrow_mut();
+                if let Err(err) = ram_core::fixes::run(&Action::Open("ms-settings:startupapps".into())) {
+                    state.set_status(err);
+                }
+            }
+            redraw();
+        });
+    }
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        task_manager.on_set_paused(move |name, paused| {
+            state.borrow_mut().set_paused(&name, paused);
+            redraw();
+        });
+    }
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        task_manager.on_set_priority(move |name, index| {
+            let priority = match index {
+                0 => Priority::Low,
+                2 => Priority::High,
+                _ => Priority::Normal,
+            };
+            state.borrow_mut().set_priority(&name, priority);
+            redraw();
+        });
+    }
+    {
+        let run = act(Box::new(|state, ui| {
+            let tm = ui.global::<TaskManager>();
+            if state.run(&tm.get_run_text()) {
+                tm.set_run_text("".into());
+                tm.set_run_open(false);
+            }
+        }));
+        task_manager.on_run_task(move |_| run());
+    }
+    task_manager.on_find_lockers(act(Box::new(|state, ui| {
+        let path = ui.global::<TaskManager>().get_unlock_path().to_string();
+        state.find_lockers(vec![path]);
+    })));
+    task_manager.on_choose_file(act(Box::new(|state, ui| {
+        if let Some(path) = rfd::FileDialog::new().set_title("Which file won't delete?").pick_file() {
+            let path = path.to_string_lossy().into_owned();
+            ui.global::<TaskManager>().set_unlock_path(path.as_str().into());
+            state.find_lockers(vec![path]);
+        }
+    })));
+    task_manager.on_choose_folder(act(Box::new(|state, ui| {
+        if let Some(path) = rfd::FileDialog::new().set_title("Which folder won't delete?").pick_folder() {
+            let path = path.to_string_lossy().into_owned();
+            ui.global::<TaskManager>().set_unlock_path(path.as_str().into());
+            state.find_lockers(vec![path]);
+        }
+    })));
+    task_manager.on_end_all_lockers(act(Box::new(|state, _| state.end_all_lockers())));
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        task_manager.on_set_unlock_menu(move |on| {
+            {
+                let mut state = state.borrow_mut();
+                #[cfg(windows)]
+                match ram_core::win::shell_menu::set_enabled(on) {
+                    Ok(()) => {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.global::<TaskManager>().set_unlock_menu(on);
+                        }
+                        state.set_status(if on {
+                            "Right-click a file and pick \"What's using this?\"".to_string()
+                        } else {
+                            "Removed from the right-click menu".to_string()
+                        });
+                    }
+                    Err(err) => state.set_status(err),
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (on, &ui_weak);
+                    state.set_status("The right-click menu is a Windows feature".to_string());
+                }
+            }
+            redraw();
+        });
+    }
+    unlock_watch
+}
+
+/// Width of the window with both cards: mirrors `card-width`, `card-gap`,
+/// `task-width` and `margin-x` in app.slint.
+const OPEN_WINDOW_WIDTH: f32 = 380.0 + 14.0 + 940.0 + 2.0 * 28.0;
+
+/// Slides the window left if, with the task manager open, it would run past
+/// the right edge of its screen.
+fn keep_on_screen(ui: &AppWindow) {
+    let window = ui.window();
+    let position = window.position();
+    let width = (OPEN_WINDOW_WIDTH * window.scale_factor()) as i32;
+    let screen = window
+        .with_winit_window(|w| w.current_monitor().map(|m| (m.position().x, m.position().x + m.size().width as i32)))
+        .flatten();
+    if let Some((left, right)) = screen {
+        if position.x + width > right {
+            window.set_position(slint::PhysicalPosition::new((right - width).max(left), position.y));
+        }
+    }
+}
+
+/// Shows a file selected in Explorer (or Finder in the Mac demo).
+fn reveal_in_file_manager(path: &str) -> Result<(), String> {
+    let result = if cfg!(windows) {
+        std::process::Command::new("explorer").arg(format!("/select,{path}")).spawn()
+    } else {
+        std::process::Command::new("open").args(["-R", path]).spawn()
+    };
+    result.map(|_| ()).map_err(|_| "Couldn't open the file's folder".to_string())
+}
+
+fn open_url(url: &str) -> Result<(), String> {
+    let result = if cfg!(windows) {
+        std::process::Command::new("explorer").arg(url).spawn()
+    } else {
+        std::process::Command::new("open").arg(url).spawn()
+    };
+    result.map(|_| ()).map_err(|_| "Couldn't open the browser".to_string())
+}
+
+/// Percent-encodes everything but letters, digits and a few safe marks.
+fn url_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            b' ' => "+".to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// Buttons that act on memory and apps.
@@ -593,4 +929,16 @@ fn log_error(message: &str) {
         let _ = writeln!(file, "{message}");
     }
     eprintln!("{message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_search_terms() {
+        assert_eq!(url_encode("what is chrome.exe"), "what+is+chrome.exe");
+        assert_eq!(url_encode("a&b=c/d"), "a%26b%3Dc%2Fd");
+        assert_eq!(url_encode("é"), "%C3%A9");
+    }
 }
