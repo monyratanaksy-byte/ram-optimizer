@@ -701,8 +701,6 @@ fn sparkline(values: &[f32], capacity: usize) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ram_core::mock::MockSource;
-    use ram_core::settings::Settings;
 
     #[test]
     fn charts_fill_from_the_right_on_the_plot() {

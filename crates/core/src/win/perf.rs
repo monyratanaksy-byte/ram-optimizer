@@ -36,7 +36,10 @@ const MODE_BALANCED: GUID = GUID::from_u128(0);
 const MODE_BETTER: GUID = GUID::from_u128(0x3af9b8d9_7c97_431d_ad78_34a8bfea439f);
 const MODE_BEST: GUID = GUID::from_u128(0xded574b5_45a0_4f42_8737_46345c09c238);
 
-#[link(name = "powrprof")]
+// These two are undocumented, so they're missing from Microsoft's import
+// library (powrprof.lib) and the MSVC linker can't find them. raw-dylib binds
+// to powrprof.dll directly, which works with both MSVC and MinGW.
+#[link(name = "powrprof", kind = "raw-dylib")]
 extern "system" {
     // Behind the power mode slider; exported by powrprof.dll since Windows 10
     // 1709 but not declared in windows-sys.
