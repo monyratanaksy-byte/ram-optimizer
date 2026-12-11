@@ -51,6 +51,15 @@ pub struct Settings {
     pub close_when_gaming: Vec<String>,
     /// Per-app RAM caps in bytes.
     pub limits: BTreeMap<String, u64>,
+    /// Per-app settings to apply every time the app starts.
+    pub rules: BTreeMap<String, AppRule>,
+}
+
+/// What to do with an app each time it starts ("Remember for this app").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppRule {
+    pub priority: crate::Priority,
+    pub efficient: bool,
 }
 
 impl Default for Settings {
@@ -67,6 +76,7 @@ impl Default for Settings {
             tray_percent: true,
             close_when_gaming: Vec::new(),
             limits: BTreeMap::new(),
+            rules: BTreeMap::new(),
         }
     }
 }
@@ -134,6 +144,19 @@ impl Settings {
                         .collect();
                 }
                 // "Chrome:2048|Discord:512", in MB.
+                "rules" => {
+                    // Chrome:low:eco|Discord:high:-
+                    settings.rules = value
+                        .split('|')
+                        .filter_map(|entry| {
+                            let mut parts = entry.rsplitn(3, ':');
+                            let efficient = parts.next()?.trim() == "eco";
+                            let priority = crate::Priority::from_key(parts.next()?.trim())?;
+                            let name = parts.next()?.trim();
+                            (!name.is_empty()).then(|| (name.to_string(), AppRule { priority, efficient }))
+                        })
+                        .collect();
+                }
                 "limits" => {
                     settings.limits = value
                         .split('|')
@@ -157,8 +180,13 @@ impl Settings {
             .iter()
             .map(|(name, bytes)| format!("{name}:{}", bytes / crate::MIB))
             .collect();
+        let rules: Vec<String> = self
+            .rules
+            .iter()
+            .map(|(name, rule)| format!("{name}:{}:{}", rule.priority.key(), if rule.efficient { "eco" } else { "-" }))
+            .collect();
         format!(
-            "auto_clear={}\nauto_threshold={}\nauto_interval={}\nstart_with_windows={}\nadmin_mode={}\nalerts={}\ntheme={}\nauto_game_mode={}\ntray_percent={}\nclose_when_gaming={}\nlimits={}\n",
+            "auto_clear={}\nauto_threshold={}\nauto_interval={}\nstart_with_windows={}\nadmin_mode={}\nalerts={}\ntheme={}\nauto_game_mode={}\ntray_percent={}\nclose_when_gaming={}\nlimits={}\nrules={}\n",
             self.auto_clear,
             self.auto_threshold,
             self.auto_interval,
@@ -170,6 +198,7 @@ impl Settings {
             self.tray_percent,
             self.close_when_gaming.join("|"),
             limits.join("|"),
+            rules.join("|"),
         )
     }
 }
@@ -192,6 +221,7 @@ mod tests {
             tray_percent: false,
             close_when_gaming: vec!["Chrome".into(), "Spotify".into()],
             limits: BTreeMap::from([("Chrome".into(), 2048 * crate::MIB), ("Discord".into(), 512 * crate::MIB)]),
+            rules: BTreeMap::from([("Steam".into(), AppRule { priority: crate::Priority::Low, efficient: true })]),
         };
         assert_eq!(Settings::parse(&settings.to_text()), settings);
     }
@@ -209,6 +239,17 @@ mod tests {
     fn skips_broken_limits() {
         let settings = Settings::parse("limits=Chrome:2048|Bad|Zero:0|:5|Slack:abc");
         assert_eq!(settings.limits, BTreeMap::from([("Chrome".into(), 2048 * crate::MIB)]));
+    }
+
+    #[test]
+    fn remembers_app_rules() {
+        let mut settings = Settings::default();
+        settings.rules.insert("Chrome".into(), AppRule { priority: crate::Priority::Low, efficient: true });
+        settings.rules.insert("Discord".into(), AppRule { priority: crate::Priority::High, efficient: false });
+        assert_eq!(Settings::parse(&settings.to_text()).rules, settings.rules);
+        // Broken entries are skipped, good ones kept.
+        let parsed = Settings::parse("rules=Chrome:low:eco|Bad|:high:-|Slack:loud:-");
+        assert_eq!(parsed.rules.len(), 1);
     }
 
     #[test]

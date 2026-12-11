@@ -1,5 +1,6 @@
 //! Copies the state into the window's properties and lists.
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -7,12 +8,13 @@ use ram_core::auto::{AutoClear, SHORT_INTERVAL};
 use ram_core::checkup::Level;
 use ram_core::closing::CloseState;
 use ram_core::history::{Peak, MINUTES_PER_DAY};
-use ram_core::{format_size, to_gb, AppUsage, Pressure, Priority, GIB, MIB};
-use slint::{ComponentHandle, Model, VecModel};
+use ram_core::breakdown::{self, Caution, Group, SliceKind};
+use ram_core::{format_size, to_gb, AppUsage, Pressure, Priority, Signature, GIB, MIB};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::state::{State, CHART_LEN, RECENT_LEN, RESORT_EVERY};
 use crate::{
-    AppRow, AppWindow, FindingRow, GamingRow, LockerRow, ProcessRow, StartupItem, StartupRow, TaskManager, TaskRow,
+    AppRow, AppWindow, ChartSeries, FindingRow, GamingRow, HeatRow, LockerRow, MemorySlice, ProcessRow, StartupItem, StartupRow, TaskManager, TaskRow,
 };
 
 /// Sustained growth above this shows a "+X MB/min" chip.
@@ -22,7 +24,13 @@ const SPARK_W: f32 = 320.0;
 const SPARK_H: f32 = 48.0;
 /// Plot area of the task manager's `LiveChart`s, in pixels; the paths are
 /// drawn on exactly this size (taskmanager.slint).
-const CHART: (f32, f32) = (414.0, 40.0);
+const CHART: (f32, f32) = (414.0, 72.0);
+/// The charts' time ranges, in seconds (one sample a second).
+const CHART_RANGES: [usize; 3] = [60, 300, CHART_LEN];
+/// At most this many points across a chart; longer ranges average.
+const CHART_POINTS: usize = 200;
+/// Apps offered their own line on the charts.
+const CHART_APPS: usize = 5;
 /// The 24-hour graph averages every 10 minutes into one point.
 const DAY_BUCKET: usize = 10;
 /// How many apps the close-when-gaming list offers.
@@ -86,11 +94,7 @@ fn render_apps(ui: &AppWindow, state: &State) {
                 .unwrap_or_default();
             let closing = state.closing.state(&app.name, now);
             let limit = state.settings.limits.get(&app.name).copied();
-            // Suggest three quarters of what it uses now.
-            let start = limit.map_or(half_gb_steps(app.bytes * 3 / 4), half_gb_steps);
-            let end = half_gb_steps(app.bytes.max(limit.unwrap_or(0)) * 2)
-                .max(40)
-                .min(half_gb_steps(state.snap.total).max(5));
+            let (start, end) = limit_slider(app.bytes, limit, state.snap.total);
             let icon = state.icon(&app.name);
             // One chip per row: a frozen app outranks growth, paused outranks idle.
             let growth = if app.not_responding && !gone { "not responding".to_string() } else { growth };
@@ -161,6 +165,37 @@ fn chart_paths(values: &[f32], span: usize, top: f32, (width, height): (f32, f32
     (line, area)
 }
 
+/// The RAM limit slider's start and end, in tenths of a GB: the current
+/// limit, or a suggestion of three quarters of what the app uses now.
+fn limit_slider(bytes: u64, limit: Option<u64>, total: u64) -> (i32, i32) {
+    let start = limit.map_or(half_gb_steps(bytes * 3 / 4), half_gb_steps);
+    let end = half_gb_steps(bytes.max(limit.unwrap_or(0)) * 2).max(40).min(half_gb_steps(total).max(5));
+    (start.min(end), end)
+}
+
+/// Windows Task Manager's "Power usage" scale, from CPU, GPU and disk.
+fn power_text(app: &AppUsage) -> &'static str {
+    let score = app.cpu + app.gpu * 0.8 + app.disk_per_sec as f32 / MIB as f32 * 2.0;
+    match score {
+        s if s < 1.0 => "Very low",
+        s if s < 5.0 => "Low",
+        s if s < 15.0 => "Moderate",
+        s if s < 30.0 => "High",
+        _ => "Very high",
+    }
+}
+
+/// "running 3 h", "running 12 min".
+fn uptime_text(secs: u64) -> String {
+    match secs {
+        0 => String::new(),
+        s if s < 60 => "just started".to_string(),
+        s if s < 3600 => format!("running {} min", s / 60),
+        s if s < 86_400 => format!("running {} h", s / 3600),
+        s => format!("running {} days", s / 86_400),
+    }
+}
+
 /// "1.2 MB/s", "300 KB/s", or "0" when idle.
 fn disk_text(bytes_per_sec: u64) -> String {
     match bytes_per_sec {
@@ -184,17 +219,21 @@ pub fn render_task_manager(ui: &AppWindow, state: &mut State) {
     let now = Instant::now();
     let selected = tm.get_selected().to_string();
     render_charts(&tm, state, &selected);
-    let windowed = state.apps.iter().filter(|a| a.has_window).count();
+    let count = |section: Section| state.all_apps.iter().filter(|a| section_of(a) == section).count();
     tm.set_count_text(
         format!(
-            "{windowed} apps and {} background processes. Click one for details.",
-            state.apps.len() - windowed
+            "{} apps, {} background and {} Windows processes. Click one for details.",
+            count(Section::Apps),
+            count(Section::Background),
+            count(Section::Windows)
         )
         .into(),
     );
     let hung = state.apps.iter().find(|a| a.not_responding).map(|a| a.name.clone()).unwrap_or_default();
     tm.set_hung_app(hung.into());
     tm.set_status(state.current_status().into());
+    render_performance_tab(&tm, state);
+    render_memory_tab(&tm, state);
     render_startup_tab(&tm, state);
     render_unlock_tab(&tm, state);
 
@@ -202,7 +241,13 @@ pub fn render_task_manager(ui: &AppWindow, state: &mut State) {
     // seconds, so rows don't jump around while you read them.
     let (column, descending) = (tm.get_sort_column(), tm.get_sort_desc());
     let filter = tm.get_filter().to_lowercase();
-    let listed = state.listed_apps();
+    // Everything running, plus apps that just exited (dimmed for a moment).
+    let mut listed: Vec<(&AppUsage, bool)> = state.all_apps.iter().map(|a| (a, false)).collect();
+    for (app, _) in &state.gone {
+        if !state.all_apps.iter().any(|a| a.name == app.name) {
+            listed.push((app, true));
+        }
+    }
     let matches = |name: &str| filter.is_empty() || name.to_lowercase().contains(&filter);
     let due = match &state.task_sorted {
         Some((at, c, d, f)) => *c != column || *d != descending || *f != filter || now.duration_since(*at) >= RESORT_EVERY,
@@ -216,7 +261,8 @@ pub fn render_task_manager(ui: &AppWindow, state: &mut State) {
             let ordering = match column {
                 0 => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                 2 => a.cpu.total_cmp(&b.cpu),
-                3 => a.disk_per_sec.cmp(&b.disk_per_sec),
+                3 => a.gpu.total_cmp(&b.gpu),
+                4 => a.disk_per_sec.cmp(&b.disk_per_sec),
                 _ => a.bytes.cmp(&b.bytes),
             };
             if descending { ordering.reverse() } else { ordering }
@@ -255,18 +301,28 @@ pub fn render_task_manager(ui: &AppWindow, state: &mut State) {
                 ("closed".to_string(), false)
             } else if closing {
                 ("ending…".to_string(), false)
+            } else if app.system {
+                ("Windows".to_string(), false)
+            } else if app.restricted {
+                ("needs admin".to_string(), false)
             } else if app.not_responding {
                 ("not responding".to_string(), true)
             } else if app.paused {
                 ("paused".to_string(), false)
+            } else if app.efficient {
+                ("efficiency".to_string(), false)
             } else if let Some(growth) = growth {
                 (growth, true)
+            } else if let Some(limit) = state.settings.limits.get(&app.name) {
+                (format!("≤ {}", short_gb(*limit)), false)
             } else if app.foreground {
                 ("in use".to_string(), false)
             } else if let Some(minutes) = app.idle_minutes {
                 (format!("idle {minutes}m"), false)
-            } else {
+            } else if app.has_window {
                 ("open".to_string(), false)
+            } else {
+                ("running".to_string(), false)
             };
             let icon = state.icon(&app.name);
             TaskRow {
@@ -275,18 +331,23 @@ pub fn render_task_manager(ui: &AppWindow, state: &mut State) {
                 letter: initial(&app.name).into(),
                 has_icon: icon.is_some(),
                 icon: icon.unwrap_or_default(),
-                ram: format_size(app.bytes).into(),
-                cpu: cpu_text(app.cpu).into(),
-                disk: disk_text(app.disk_per_sec).into(),
+                ram: known(app, format_size(app.bytes)).into(),
+                cpu: known(app, cpu_text(app.cpu)).into(),
+                gpu: known(app, cpu_text(app.gpu)).into(),
+                disk: known(app, disk_text(app.disk_per_sec)).into(),
+                power: known(app, power_text(app).to_string()).into(),
                 status: status.into(),
                 status_warn: warn,
                 startup: starts_with_windows(state, &app.name),
                 gone,
                 closing,
+                locked: app.system || app.restricted,
             }
         })
         .collect();
-    let rows = with_sections(rows, |name| listed.iter().any(|(a, _)| a.name == name && a.has_window));
+    let rows = with_sections(rows, |name| {
+        listed.iter().find(|(a, _)| a.name == name).map_or(Section::Background, |(a, _)| section_of(a))
+    });
     state.task_order = order;
     if sorted_now {
         state.task_sorted = Some((now, column, descending, filter));
@@ -294,16 +355,27 @@ pub fn render_task_manager(ui: &AppWindow, state: &mut State) {
     sync_rows(&state.task_rows, rows);
 
     // The selected app's processes.
-    let selected_app = state.apps.iter().find(|a| a.name == selected).cloned();
+    let selected_app = state.all_apps.iter().find(|a| a.name == selected).cloned();
     match selected_app {
         Some(app) => {
             tm.set_selected_detail(match app.processes {
                 1 => "1 process".to_string(),
                 n => format!("{n} processes"),
             }.into());
-            tm.set_selected_ram(format_size(app.bytes).into());
-            tm.set_selected_cpu(cpu_text(app.cpu).into());
-            tm.set_selected_disk(disk_text(app.disk_per_sec).into());
+            tm.set_selected_ram(known(&app, format_size(app.bytes)).into());
+            tm.set_selected_cpu(known(&app, cpu_text(app.cpu)).into());
+            tm.set_selected_disk(known(&app, disk_text(app.disk_per_sec)).into());
+            // Why the controls are missing, for apps they can't touch.
+            tm.set_selected_locked(
+                if app.system {
+                    "Part of Windows. RAM Optimizer shows it, but won't change or end it."
+                } else if app.restricted {
+                    "Runs as administrator. Turn on admin mode (Settings › General) to see and manage it."
+                } else {
+                    ""
+                }
+                .into(),
+            );
             tm.set_selected_letter(initial(&app.name).into());
             let icon = state.icon(&app.name);
             tm.set_selected_has_icon(icon.is_some());
@@ -321,7 +393,26 @@ pub fn render_task_manager(ui: &AppWindow, state: &mut State) {
                 "In the background"
             };
             let online = if app.connections > 0 { " · online" } else { "" };
-            tm.set_selected_activity(format!("{state_word}{online}").into());
+            let uptime = uptime_text(app.running_secs);
+            let uptime = if uptime.is_empty() { uptime } else { format!(" · {uptime}") };
+            tm.set_selected_activity(format!("{state_word}{online}{uptime}").into());
+            tm.set_selected_gpu(known(&app, cpu_text(app.gpu)).into());
+            tm.set_selected_vram(known(&app, if app.vram == 0 { "0".to_string() } else { format_size(app.vram) }).into());
+            tm.set_selected_efficient(app.efficient);
+            tm.set_selected_remembered(state.settings.rules.contains_key(&app.name));
+            let limit = state.settings.limits.get(&app.name).copied();
+            let (start, end) = limit_slider(app.bytes, limit, state.snap.total);
+            tm.set_selected_limited(limit.is_some());
+            tm.set_selected_limit_text(limit.map_or("None".to_string(), short_gb).into());
+            tm.set_selected_limit_tenths(start);
+            tm.set_selected_limit_max(end);
+            let (publisher, signed) = match state.source.publisher(&app.name) {
+                Some(Signature::Signed(name)) => (format!("✓ Signed by {name}"), true),
+                Some(Signature::Unsigned) => ("Not signed. Make sure you know this app.".to_string(), false),
+                None => (String::new(), true),
+            };
+            tm.set_selected_publisher(publisher.into());
+            tm.set_selected_signed(signed);
             tm.set_selected_paused(app.paused);
             tm.set_selected_priority(match app.priority {
                 Priority::Low => 0,
@@ -342,6 +433,8 @@ pub fn render_task_manager(ui: &AppWindow, state: &mut State) {
         }
         None => {
             tm.set_selected_activity("".into());
+            tm.set_selected_publisher("".into());
+            tm.set_selected_locked("".into());
             tm.set_selected_paused(false);
             tm.set_selected_priority(1);
             tm.set_selected_detail(if selected.is_empty() { "" } else { "Not running" }.into());
@@ -350,47 +443,574 @@ pub fn render_task_manager(ui: &AppWindow, state: &mut State) {
     }
 }
 
-/// Apps with a window first, then background processes, each under a title.
-fn with_sections(rows: Vec<TaskRow>, has_window: impl Fn(&str) -> bool) -> Vec<TaskRow> {
-    let (apps, background): (Vec<TaskRow>, Vec<TaskRow>) = rows.into_iter().partition(|r| has_window(&r.name));
-    let section = |title: &str, rows: Vec<TaskRow>| -> Vec<TaskRow> {
+/// A number, or a dash for an app Windows won't let us read.
+fn known(app: &AppUsage, value: String) -> String {
+    if app.restricted { "—".to_string() } else { value }
+}
+
+/// The task manager's sections, in the order they're shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    Apps,
+    Background,
+    Windows,
+}
+
+fn section_of(app: &AppUsage) -> Section {
+    if app.system {
+        Section::Windows
+    } else if app.has_window {
+        Section::Apps
+    } else {
+        Section::Background
+    }
+}
+
+/// Apps with a window, then background processes, then Windows' own, each
+/// under a title.
+fn with_sections(rows: Vec<TaskRow>, section: impl Fn(&str) -> Section) -> Vec<TaskRow> {
+    let mut all = Vec::new();
+    for (kind, title) in [
+        (Section::Apps, "Apps"),
+        (Section::Background, "Background processes"),
+        (Section::Windows, "Windows processes"),
+    ] {
+        let rows: Vec<TaskRow> = rows.iter().filter(|r| section(&r.name) == kind).cloned().collect();
         if rows.is_empty() {
-            return rows;
+            continue;
         }
-        let header = TaskRow { header: format!("{title} ({})", rows.len()).into(), ..Default::default() };
-        std::iter::once(header).chain(rows).collect()
-    };
-    let mut all = section("Apps", apps);
-    all.extend(section("Background processes", background));
+        all.push(TaskRow { header: format!("{title} ({})", rows.len()).into(), ..Default::default() });
+        all.extend(rows);
+    }
     all
 }
 
 /// The CPU and memory charts, with the selected app's part drawn on top.
+/// A chart sample as a number.
+trait Sample {
+    fn to_f64(self) -> f64;
+}
+impl Sample for f32 {
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+}
+impl Sample for u64 {
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+}
+
+/// The last `count` values, averaged into points `bucket` samples wide
+/// (lined up on the newest), each divided by `top`. Values recorded for
+/// less than `count` are padded with zeros on the left, so every line has the
+/// same points as the total.
+fn chart_points<T: Copy + Sample>(values: &VecDeque<T>, count: usize, bucket: usize, top: f64) -> Vec<f32> {
+    let skip = values.len().saturating_sub(count);
+    let mut tail: Vec<f64> = values.iter().skip(skip).map(|v| v.to_f64()).collect();
+    if tail.len() < count {
+        let mut padded = vec![0.0; count - tail.len()];
+        padded.append(&mut tail);
+        tail = padded;
+    }
+    let mut points: Vec<f32> =
+        tail.rchunks(bucket.max(1)).map(|c| (c.iter().sum::<f64>() / c.len() as f64 / top.max(1e-9)) as f32).collect();
+    points.reverse();
+    points
+}
+
 fn render_charts(tm: &TaskManager, state: &State, selected: &str) {
-    // The charts fill their width from the start and cover up to CHART_LEN
-    // seconds; the caption says how long.
-    let span = state.cpu_history.len().clamp(2, CHART_LEN);
-    let cpu: Vec<f32> = state.cpu_history.iter().copied().collect();
-    let (line, area) = chart_paths(&cpu, span, 100.0, CHART);
+    // The range picked, or less while there isn't that much history yet;
+    // the chart fills its width either way and labels how far back it goes.
+    let range = CHART_RANGES[tm.get_chart_range().clamp(0, CHART_RANGES.len() as i32 - 1) as usize];
+    let count = state.cpu_history.len().min(range).max(2);
+    let bucket = count.div_ceil(CHART_POINTS);
+    let total = state.snap.total as f64;
+
+    let cpu = chart_points(&state.cpu_history, count, bucket, 100.0);
+    let (line, area) = chart_paths(&cpu, cpu.len(), 1.0, CHART);
     tm.set_cpu_line(line.into());
     tm.set_cpu_area(area.into());
-    tm.set_cpu_value(cpu.last().map_or("…".to_string(), |&v| format!("{v:.0}%")).into());
+    tm.set_cpu_value(state.cpu_history.back().map_or("…".to_string(), |&v| format!("{v:.0}%")).into());
+    tm.set_cpu_points(ModelRc::new(VecModel::from(cpu)));
 
-    let total = state.snap.total as f32;
-    let ram: Vec<f32> = state.ram_history.iter().map(|&b| b as f32).collect();
-    let (line, area) = chart_paths(&ram, span, total, CHART);
+    let ram = chart_points(&state.ram_history, count, bucket, total);
+    let (line, area) = chart_paths(&ram, ram.len(), 1.0, CHART);
     tm.set_ram_line(line.into());
     tm.set_ram_area(area.into());
     tm.set_ram_value(format!("{:.1} GB of {:.0} GB", to_gb(state.snap.used), to_gb(state.snap.total)).into());
     tm.set_ram_scale(format!("{:.0} GB", to_gb(state.snap.total)).into());
+    tm.set_ram_top(to_gb(state.snap.total) as f32);
+    tm.set_ram_points(ModelRc::new(VecModel::from(ram)));
 
-    let cpu_overlay = state.app_cpu_history.get(selected).map(|h| h.iter().copied().collect::<Vec<f32>>());
-    tm.set_cpu_overlay(cpu_overlay.map_or(String::new(), |v| chart_paths(&v, span, 100.0, CHART).1).into());
-    let ram_overlay = state.app_history.get(selected).map(|h| h.iter().map(|&b| b as f32).collect::<Vec<f32>>());
-    tm.set_ram_overlay(ram_overlay.map_or(String::new(), |v| chart_paths(&v, span, total, CHART).1).into());
+    tm.set_chart_step(bucket as i32);
+    tm.set_chart_span(span_text(count as u64).into());
+    tm.set_chart_since(format!("{} ago", span_text(count as u64).trim_start_matches("last ")).into());
 
-    // One sample a second.
-    tm.set_chart_span(span_text(state.cpu_history.len() as u64).into());
+    // The biggest apps get a line you can switch on; the selected app always
+    // has one, so its part is easy to see.
+    let mut names: Vec<&AppUsage> = state.apps.iter().filter(|a| !a.system).collect();
+    names.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+    let mut picked: Vec<String> = names.iter().take(CHART_APPS).map(|a| a.name.clone()).collect();
+    if !selected.is_empty() && !picked.iter().any(|n| n == selected) && state.app_history.contains_key(selected) {
+        picked.pop();
+        picked.push(selected.to_string());
+    }
+    let series: Vec<ChartSeries> = picked
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let cpu = state.app_cpu_history.get(name).map_or_else(Vec::new, |h| chart_points(h, count, bucket, 100.0));
+            let ram = state.app_history.get(name).map_or_else(Vec::new, |h| chart_points(h, count, bucket, total));
+            ChartSeries {
+                name: name.as_str().into(),
+                color: i as i32,
+                on: name == selected || state.chart_pins.contains(name),
+                selected: name == selected,
+                cpu_line: chart_paths(&cpu, cpu.len(), 1.0, CHART).0.into(),
+                ram_line: chart_paths(&ram, ram.len(), 1.0, CHART).0.into(),
+                cpu: ModelRc::new(VecModel::from(cpu)),
+                ram: ModelRc::new(VecModel::from(ram)),
+            }
+        })
+        .collect();
+    // Updated in place, so the chips keep their hover state.
+    sync_rows(&state.chart_series, series);
+}
+
+/// How much heat an app is making: its share of the CPU and GPU load.
+fn heat_score(app: &AppUsage) -> f32 {
+    app.cpu + app.gpu * 0.8
+}
+
+/// 0 cool, 1 warm, 2 hot, for coloring a temperature.
+fn temp_level(celsius: f32, hot_at: f32) -> i32 {
+    if celsius >= hot_at {
+        2
+    } else if celsius >= hot_at - 15.0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn ghz(mhz: u32) -> String {
+    format!("{:.1} GHz", mhz as f32 / 1000.0)
+}
+
+/// "2 days 5 h", "3 h 10 min", "12 min".
+fn duration_text(secs: u64) -> String {
+    let (days, hours, minutes) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60);
+    match (days, hours) {
+        (0, 0) => format!("{minutes} min"),
+        (0, h) => format!("{h} h {minutes} min"),
+        (d, h) => format!("{d} day{} {h} h", if d == 1 { "" } else { "s" }),
+    }
+}
+
+/// The Performance tab: hardware tiles, and which apps make the most heat.
+fn render_performance_tab(tm: &TaskManager, state: &State) {
+    let stats = &state.stats;
+    let cpu_now = state.cpu_history.back().copied().unwrap_or(0.0);
+    tm.set_cpu_tile_value(format!("{cpu_now:.0}%").into());
+    tm.set_cpu_tile_detail(
+        match (stats.cpu_mhz, stats.cpu_base_mhz) {
+            (Some(now), Some(base)) => format!("{} · base {}", ghz(now), ghz(base)),
+            (Some(now), None) => ghz(now),
+            _ => "Speed not reported".to_string(),
+        }
+        .into(),
+    );
+    tm.set_cpu_temp(stats.cpu_temp.map_or(String::new(), |t| format!("{t:.0}°C")).into());
+    tm.set_cpu_temp_level(stats.cpu_temp.map_or(0, |t| temp_level(t, 85.0)));
+
+    tm.set_gpu_tile_value(format!("{:.0}%", stats.gpu_usage).into());
+    tm.set_gpu_tile_detail(
+        stats.gpu_fan_rpm.map_or("Fan speed not reported".to_string(), |rpm| format!("Fan {rpm} RPM")).into(),
+    );
+    tm.set_gpu_temp(stats.gpu_temp.map_or(String::new(), |t| format!("{t:.0}°C")).into());
+    tm.set_gpu_temp_level(stats.gpu_temp.map_or(0, |t| temp_level(t, stats.gpu_hot_at.unwrap_or(85.0))));
+
+    let snap = &state.snap;
+    tm.set_memory_tile_value(format!("{:.1} GB", to_gb(snap.used)).into());
+    tm.set_memory_tile_detail(format!("of {:.0} GB · {:.0}% in use", to_gb(snap.total), snap.used_ratio() * 100.0).into());
+
+    match (stats.vram_used, stats.vram_total) {
+        (Some(used), Some(total)) => {
+            tm.set_vram_tile_value(format_size(used).into());
+            tm.set_vram_tile_detail(format!("of {}", format_size(total)).into());
+        }
+        (Some(used), None) => {
+            tm.set_vram_tile_value(format_size(used).into());
+            tm.set_vram_tile_detail("in use".into());
+        }
+        _ => {
+            tm.set_vram_tile_value("—".into());
+            tm.set_vram_tile_detail("Not reported by this GPU".into());
+        }
+    }
+
+    match (stats.disk_free, stats.disk_total) {
+        (Some(free), Some(total)) => {
+            tm.set_disk_tile_value(format!("{} free", format_size(free)).into());
+            tm.set_disk_tile_detail(format!("of {} on the Windows drive", format_size(total)).into());
+        }
+        _ => {
+            tm.set_disk_tile_value("—".into());
+            tm.set_disk_tile_detail("Couldn't read the Windows drive".into());
+        }
+    }
+
+    // Laptops: the battery. Desktops: how long Windows has been running.
+    match stats.battery {
+        Some(battery) => {
+            tm.set_power_tile_title("Battery".into());
+            tm.set_power_tile_value(format!("{}%", battery.percent).into());
+            tm.set_power_tile_detail(
+                match (battery.charging, battery.minutes_left) {
+                    (true, _) => "Charging".to_string(),
+                    (false, Some(minutes)) => format!("{} left · up {}", duration_text(minutes as u64 * 60), duration_text(stats.uptime_secs)),
+                    (false, None) => format!("On battery · up {}", duration_text(stats.uptime_secs)),
+                }
+                .into(),
+            );
+        }
+        None => {
+            tm.set_power_tile_title("Running for".into());
+            tm.set_power_tile_value(duration_text(stats.uptime_secs).into());
+            tm.set_power_tile_detail("since Windows started".into());
+        }
+    }
+
+    // What's heating the PC: apps by share of the CPU and GPU load.
+    let mut hot: Vec<&AppUsage> = state.all_apps.iter().filter(|a| heat_score(a) > 0.05).collect();
+    hot.sort_by(|a, b| heat_score(b).total_cmp(&heat_score(a)));
+    let total: f32 = state.all_apps.iter().map(heat_score).sum::<f32>().max(0.01);
+    let rows: Vec<HeatRow> = hot
+        .iter()
+        .take(5)
+        .map(|app| {
+            let share = heat_score(app) / total;
+            let icon = state.icon(&app.name);
+            HeatRow {
+                name: app.name.as_str().into(),
+                letter: initial(&app.name).into(),
+                has_icon: icon.is_some(),
+                icon: icon.unwrap_or_default(),
+                share,
+                percent: format!("{:.0}%", share * 100.0).into(),
+                detail: format!("CPU {} · GPU {}", cpu_text(app.cpu), cpu_text(app.gpu)).into(),
+            }
+        })
+        .collect();
+    sync_rows(&state.heat_rows, rows);
+
+    let warmest = [stats.cpu_temp, stats.gpu_temp].into_iter().flatten().reduce(f32::max);
+    tm.set_heat_summary(
+        match (hot.first(), warmest) {
+            (Some(app), Some(t)) => format!(
+                "{} is making the most heat right now ({:.0}% of the load). Warmest sensor: {t:.0}°C.",
+                app.name,
+                heat_score(app) / total * 100.0
+            ),
+            (Some(app), None) => format!("{} is making the most heat right now.", app.name),
+            (None, _) => "Your PC is barely working right now.".to_string(),
+        }
+        .into(),
+    );
+}
+
+/// Apps with their own slice in the RAM pie (one per app color).
+const PIE_APPS: usize = 5;
+/// Slices when a group is opened, and processes in the inner ring.
+const PIE_GROUP_MAX: usize = 10;
+const PIE_PROCESSES_MAX: usize = 8;
+/// The pie's size, center and rings, in pixels (taskmanager.slint).
+const PIE_CENTER: f32 = 130.0;
+const PIE_OUTER: (f32, f32) = (80.0, 122.0);
+const PIE_INNER: (f32, f32) = (60.0, 75.0);
+
+fn slice_key(kind: &SliceKind) -> String {
+    match kind {
+        SliceKind::App(name) => format!("app:{name}"),
+        SliceKind::OtherApps(_) => "other".into(),
+        SliceKind::WindowsProcesses => "windows".into(),
+        SliceKind::WindowsKernel => "kernel".into(),
+        SliceKind::Compressed => "compressed".into(),
+        SliceKind::Cache => "cache".into(),
+        SliceKind::Free => "free".into(),
+        SliceKind::More(_) => "more".into(),
+    }
+}
+
+/// Index into `Palette.slices`: the app colors in order, then fixed ones.
+fn slice_color(kind: &SliceKind, app_index: usize) -> i32 {
+    match kind {
+        SliceKind::App(_) => (app_index % PIE_APPS) as i32,
+        SliceKind::OtherApps(_) | SliceKind::More(_) => 5,
+        SliceKind::WindowsProcesses => 6,
+        SliceKind::WindowsKernel => 7,
+        SliceKind::Compressed => 8,
+        SliceKind::Cache => 9,
+        SliceKind::Free => 10,
+    }
+}
+
+fn slice_label(kind: &SliceKind) -> String {
+    match kind {
+        SliceKind::App(name) => name.clone(),
+        SliceKind::OtherApps(1) => "1 other app".into(),
+        SliceKind::OtherApps(n) => format!("{n} other apps"),
+        SliceKind::WindowsProcesses => "Windows processes".into(),
+        SliceKind::WindowsKernel => "Windows and drivers".into(),
+        SliceKind::Compressed => "Compressed".into(),
+        SliceKind::Cache => "Cache (reusable)".into(),
+        SliceKind::Free => "Free".into(),
+        SliceKind::More(n) => format!("{n} more"),
+    }
+}
+
+/// SVG path of a ring slice from `start` to `end` (fractions of a turn,
+/// clockwise from the top), between radii `inner` and `outer`.
+fn donut_slice(start: f64, end: f64, (inner, outer): (f32, f32)) -> String {
+    // A whole ring can't be one arc: draw it as two halves.
+    if end - start >= 0.9999 {
+        return format!("{} {}", donut_slice(0.0, 0.5, (inner, outer)), donut_slice(0.5, 1.0, (inner, outer)));
+    }
+    // A hair of space between slices so neighbors read as separate.
+    let gap = if end - start > 0.004 { 0.0015 } else { 0.0 };
+    let (a0, a1) = ((start + gap) * std::f64::consts::TAU, (end - gap) * std::f64::consts::TAU);
+    let c = PIE_CENTER as f64;
+    let point = |r: f32, a: f64| (c + r as f64 * a.sin(), c - r as f64 * a.cos());
+    let large = if a1 - a0 > std::f64::consts::PI { 1 } else { 0 };
+    let (o0, o1, i1, i0) = (point(outer, a0), point(outer, a1), point(inner, a1), point(inner, a0));
+    format!(
+        "M {:.2} {:.2} A {outer} {outer} 0 {large} 1 {:.2} {:.2} L {:.2} {:.2} A {inner} {inner} 0 {large} 0 {:.2} {:.2} Z",
+        o0.0, o0.1, o1.0, o1.1, i1.0, i1.1, i0.0, i0.1,
+    )
+}
+
+fn percent_text(share: f64) -> String {
+    if share < 0.005 { "<1%".into() } else { format!("{:.0}%", share * 100.0) }
+}
+
+/// The ring's slices as rows: `bytes` of each, laid around a full turn in
+/// proportion to `whole`; `percent` is of all of RAM.
+fn ring_rows(
+    slices: &[(String, String, u64, i32, f32)],
+    whole: u64,
+    total: u64,
+    selected: &str,
+    radii: (f32, f32),
+) -> Vec<MemorySlice> {
+    let mut at = 0.0;
+    slices
+        .iter()
+        .map(|(key, label, bytes, color, shade)| {
+            let share = *bytes as f64 / whole.max(1) as f64;
+            let mid = (at + share / 2.0) * std::f64::consts::TAU;
+            let row = MemorySlice {
+                key: key.as_str().into(),
+                label: label.as_str().into(),
+                size: format_size(*bytes).into(),
+                percent: percent_text(*bytes as f64 / total.max(1) as f64).into(),
+                color: *color,
+                shade: *shade,
+                commands: donut_slice(at, at + share, radii).into(),
+                start: at as f32,
+                end: (at + share) as f32,
+                dx: mid.sin() as f32,
+                dy: -mid.cos() as f32,
+                selected: key == selected,
+            };
+            at += share;
+            row
+        })
+        .collect()
+}
+
+/// Which slice is under the pointer: `ring` 1 is the outer ring, 2 the inner
+/// one; `fraction` of a turn clockwise from the top. Returns its key, size
+/// and label for the pie's center.
+pub fn memory_hover(state: &State, ring: i32, fraction: f32) -> Option<(String, String, String)> {
+    let rows = match ring {
+        1 => &state.memory_slices,
+        2 => &state.memory_processes,
+        _ => return None,
+    };
+    rows.iter().find(|r| fraction >= r.start && fraction < r.end).map(|r| {
+        (r.key.to_string(), r.size.to_string(), format!("{} · {}", r.label, r.percent))
+    })
+}
+
+/// The Memory tab: every byte of RAM as a pie, and the selected slice.
+fn render_memory_tab(tm: &TaskManager, state: &mut State) {
+    let snap = state.snap.clone();
+    let total = snap.total;
+    let selected = tm.get_mem_selected().to_string();
+    let drill = tm.get_mem_drill().to_string();
+    let group = match drill.as_str() {
+        "other" => Some(Group::OtherApps),
+        "windows" => Some(Group::WindowsProcesses),
+        _ => None,
+    };
+    let whole = breakdown::breakdown(&snap, &state.all_apps, PIE_APPS);
+    let slices = match group {
+        Some(group) => breakdown::inside(&snap, &state.all_apps, PIE_APPS, group, PIE_GROUP_MAX),
+        None => whole.clone(),
+    };
+    // An opened group that has emptied out goes back to the whole pie.
+    if group.is_some() && slices.is_empty() {
+        tm.set_mem_drill("".into());
+    }
+    let ring_total: u64 = slices.iter().map(|s| s.bytes).sum();
+
+    let mut app_index = 0;
+    let outer: Vec<(String, String, u64, i32, f32)> = slices
+        .iter()
+        .map(|slice| {
+            let color = slice_color(&slice.kind, app_index);
+            if matches!(slice.kind, SliceKind::App(_)) {
+                app_index += 1;
+            }
+            (slice_key(&slice.kind), slice_label(&slice.kind), slice.bytes, color, 1.0)
+        })
+        .collect();
+    let outer_rows = ring_rows(&outer, ring_total, total, &selected, PIE_OUTER);
+    sync_rows(&state.memory_slices, outer_rows);
+
+    // The center: the group's size when one is open, else RAM in use.
+    match group.and_then(|g| {
+        whole.iter().find(|s| match g {
+            Group::OtherApps => matches!(s.kind, SliceKind::OtherApps(_)),
+            Group::WindowsProcesses => s.kind == SliceKind::WindowsProcesses,
+        })
+    }) {
+        Some(slice) => {
+            tm.set_mem_center_value(format_size(slice.bytes).into());
+            tm.set_mem_center_detail(slice_label(&slice.kind).into());
+            tm.set_mem_drill_title(format!("Inside {}", slice_label(&slice.kind).to_lowercase()).into());
+        }
+        None => {
+            tm.set_mem_center_value(format!("{:.1} GB", to_gb(snap.used)).into());
+            tm.set_mem_center_detail(format!("in use of {:.0} GB", to_gb(total)).into());
+            tm.set_mem_drill_title("".into());
+        }
+    }
+    let biggest = whole.iter().find(|s| matches!(s.kind, SliceKind::App(_)));
+    tm.set_mem_summary(
+        match biggest {
+            Some(slice) => format!(
+                "{} uses the most RAM: {}. Hover the pie for details, click a slice for what you can do.",
+                slice_label(&slice.kind),
+                format_size(slice.bytes)
+            ),
+            None => "Hover the pie for details, click a slice for what you can do.".to_string(),
+        }
+        .into(),
+    );
+
+    // The selected slice: what it is, how careful to be, what can be done.
+    let picked = slices.iter().position(|s| slice_key(&s.kind) == selected);
+    let Some(index) = picked else {
+        if !selected.is_empty() {
+            tm.set_mem_selected("".into());
+        }
+        sync_rows(&state.memory_processes, Vec::new());
+        return;
+    };
+    let slice = &slices[index];
+    let share = slice.bytes as f64 / total.max(1) as f64 * 100.0;
+    tm.set_mem_title(format!("{} · {}", slice_label(&slice.kind), format_size(slice.bytes)).into());
+
+    // The selected app's processes, as the inner ring.
+    let mut processes = Vec::new();
+    if let SliceKind::App(name) = &slice.kind {
+        let mut list = state.source.processes(name);
+        list.sort_by_key(|p| std::cmp::Reverse(p.bytes));
+        let sum: u64 = list.iter().map(|p| p.bytes).sum();
+        if list.len() > 1 && sum > 0 {
+            let color = outer[index].3;
+            let own = if list.len() > PIE_PROCESSES_MAX { PIE_PROCESSES_MAX - 1 } else { list.len() };
+            // Scaled to the app's slice, so the rings agree.
+            let scale = |b: u64| (b as u128 * slice.bytes as u128 / sum as u128) as u64;
+            for (i, p) in list[..own].iter().enumerate() {
+                let shade = 1.0 - 0.5 * i as f32 / own as f32;
+                processes.push((format!("pid:{}", p.pid), format!("Process {}", p.pid), scale(p.bytes), color, shade));
+            }
+            if list.len() > own {
+                let rest: u64 = list[own..].iter().map(|p| scale(p.bytes)).sum();
+                processes.push(("pid:more".into(), format!("{} more processes", list.len() - own), rest, color, 0.35));
+            }
+        }
+    }
+    let process_total: u64 = processes.iter().map(|p| p.2).sum();
+    sync_rows(&state.memory_processes, ring_rows(&processes, process_total, total, "", PIE_INNER));
+
+    let (explain, caution, level, action) = match &slice.kind {
+        SliceKind::App(name) => {
+            let app = state.all_apps.iter().find(|a| &a.name == name);
+            let count = app.map_or(0, |a| a.processes);
+            let explain = format!(
+                "{share:.1}% of your RAM, across {count} process{}{}. Ending it gives this memory back right away.",
+                if count == 1 { "" } else { "es" },
+                if processes.is_empty() { "" } else { " (the inner ring)" },
+            );
+            match app.map(breakdown::caution) {
+                Some(Caution::Blocked(why)) => (explain, why.to_string(), 2, String::new()),
+                Some(Caution::RestartOnly(why)) => (explain, why.to_string(), 1, format!("Restart {name}")),
+                Some(Caution::Warn(why)) => (explain, why.to_string(), 1, format!("End {name}")),
+                _ => (explain, "Anything unsaved in it is lost.".to_string(), 0, format!("End {name}")),
+            }
+        }
+        SliceKind::OtherApps(_) => (
+            "Apps too small for their own slice. Open it to see each one and how much it uses.".into(),
+            String::new(),
+            0,
+            "Show these apps".into(),
+        ),
+        SliceKind::More(_) => (
+            "The smallest ones, together. Each is in the Apps tab, where you can see and end it.".into(),
+            String::new(),
+            0,
+            "See them in Apps".into(),
+        ),
+        SliceKind::WindowsProcesses => (
+            "Windows' own background programs: services, the desktop, search and security. Open it to see each one."
+                .into(),
+            "These keep Windows running. Ending them can crash the PC, so RAM Optimizer won't.".into(),
+            2,
+            "Show what's inside".into(),
+        ),
+        SliceKind::WindowsKernel => (
+            "Memory no single app owns: the Windows kernel, hardware drivers, and memory apps share.".into(),
+            "Windows manages this itself and gives it back when apps close.".into(),
+            2,
+            String::new(),
+        ),
+        SliceKind::Compressed => (
+            "Memory Windows squeezed to make room, instead of writing it to the slower disk. That's a good thing.".into(),
+            String::new(),
+            0,
+            String::new(),
+        ),
+        SliceKind::Cache => (
+            "Files Windows kept in case they're needed again. Apps get this memory back instantly, so it's as good as free.".into(),
+            "Clearing it doesn't speed anything up: files load from disk again, so apps may feel slower for a bit. Needs admin mode.".into(),
+            1,
+            "Clear the cache".into(),
+        ),
+        SliceKind::Free => (
+            "Not used for anything yet. Windows hands it out the moment an app asks.".into(),
+            String::new(),
+            0,
+            String::new(),
+        ),
+    };
+    tm.set_mem_explain(explain.into());
+    tm.set_mem_caution(caution.into());
+    tm.set_mem_caution_level(level);
+    tm.set_mem_action(action.into());
 }
 
 fn render_startup_tab(tm: &TaskManager, state: &State) {
@@ -435,6 +1055,7 @@ fn render_unlock_tab(tm: &TaskManager, state: &State) {
             LockerRow {
                 pid: locker.pid as i32,
                 restart: locker.restart,
+                system: locker.system,
                 name: locker.app.as_str().into(),
                 letter: initial(&locker.app).into(),
                 has_icon: icon.is_some(),
@@ -716,9 +1337,86 @@ mod tests {
     #[test]
     fn sections_put_apps_before_background() {
         let row = |name: &str| TaskRow { name: name.into(), ..Default::default() };
-        let rows = with_sections(vec![row("Steam"), row("Chrome"), row("Spotify")], |n| n == "Chrome");
+        let section = |n: &str| match n {
+            "Chrome" => Section::Apps,
+            "Service Host" => Section::Windows,
+            _ => Section::Background,
+        };
+        let rows = with_sections(vec![row("Service Host"), row("Steam"), row("Chrome"), row("Spotify")], section);
         let titles: Vec<String> = rows.iter().map(|r| if r.header.is_empty() { r.name.to_string() } else { r.header.to_string() }).collect();
-        assert_eq!(titles, ["Apps (1)", "Chrome", "Background processes (2)", "Steam", "Spotify"]);
+        assert_eq!(
+            titles,
+            ["Apps (1)", "Chrome", "Background processes (2)", "Steam", "Spotify", "Windows processes (1)", "Service Host"]
+        );
+    }
+
+    #[test]
+    fn power_usage_follows_task_manager_scale() {
+        let app = |cpu: f32, gpu: f32, disk: u64| AppUsage { cpu, gpu, disk_per_sec: disk, ..Default::default() };
+        assert_eq!(power_text(&app(0.2, 0.0, 0)), "Very low");
+        assert_eq!(power_text(&app(3.0, 0.0, 0)), "Low");
+        assert_eq!(power_text(&app(5.0, 10.0, 0)), "Moderate");
+        assert_eq!(power_text(&app(40.0, 0.0, 0)), "Very high");
+    }
+
+    #[test]
+    fn uptime_reads_naturally() {
+        assert_eq!(uptime_text(0), "");
+        assert_eq!(uptime_text(30), "just started");
+        assert_eq!(uptime_text(185 * 60), "running 3 h");
+        assert_eq!(uptime_text(3 * 86_400), "running 3 days");
+    }
+
+    #[test]
+    fn temperatures_get_a_level() {
+        assert_eq!(temp_level(50.0, 85.0), 0);
+        assert_eq!(temp_level(72.0, 85.0), 1);
+        assert_eq!(temp_level(90.0, 85.0), 2);
+    }
+
+    #[test]
+    fn durations_read_naturally() {
+        assert_eq!(duration_text(12 * 60), "12 min");
+        assert_eq!(duration_text(3 * 3600 + 10 * 60), "3 h 10 min");
+        assert_eq!(duration_text(86_400 + 5 * 3600), "1 day 5 h");
+        assert_eq!(duration_text(2 * 86_400), "2 days 0 h");
+    }
+
+    #[test]
+    fn chart_points_average_and_line_up_on_the_newest() {
+        let values: VecDeque<f32> = (1..=10).map(|v| v as f32).collect();
+        // Buckets of 4 from the newest: [7..10], [3..6], [1, 2].
+        assert_eq!(chart_points(&values, 10, 4, 1.0), vec![1.5, 4.5, 8.5]);
+        // Shorter history is padded with zeros on the left.
+        assert_eq!(chart_points(&values, 12, 1, 10.0)[..3], [0.0, 0.0, 0.1]);
+        assert_eq!(chart_points(&values, 3, 1, 10.0), vec![0.8, 0.9, 1.0]);
+    }
+
+    #[test]
+    fn hover_finds_the_slice_drawn_there() {
+        let mut state = State::new(Box::new(ram_core::mock::MockSource::new()), ram_core::settings::Settings::default());
+        state.poll(false);
+        let slices = breakdown::breakdown(&state.snap, &state.all_apps, PIE_APPS);
+        let rows: Vec<(String, String, u64, i32, f32)> =
+            slices.iter().map(|s| (slice_key(&s.kind), slice_label(&s.kind), s.bytes, 0, 1.0)).collect();
+        sync_rows(&state.memory_slices, ring_rows(&rows, state.snap.total, state.snap.total, "", PIE_OUTER));
+        // The biggest app is drawn first, from the top; free memory is last.
+        assert_eq!(memory_hover(&state, 1, 0.001).map(|h| h.0).as_deref(), Some("app:Chrome"));
+        assert_eq!(memory_hover(&state, 1, 0.9999).map(|h| h.0).as_deref(), Some("free"));
+        assert_eq!(memory_hover(&state, 0, 0.5), None, "outside the rings");
+        for step in 0..100 {
+            assert!(memory_hover(&state, 1, step as f32 / 100.0).is_some(), "no gaps at {step}%");
+        }
+    }
+
+    #[test]
+    fn donut_slices_are_well_formed() {
+        let quarter = donut_slice(0.0, 0.25, PIE_OUTER);
+        assert!(quarter.starts_with("M ") && quarter.ends_with(" Z"));
+        assert!(quarter.contains(" 0 0 1 "), "a quarter is a small arc: {quarter}");
+        assert!(donut_slice(0.0, 0.75, PIE_OUTER).contains(" 0 1 1 "), "three quarters is a large arc");
+        // A whole ring is drawn as two halves, so it still renders.
+        assert_eq!(donut_slice(0.0, 1.0, PIE_OUTER).matches('M').count(), 2);
     }
 
     #[test]

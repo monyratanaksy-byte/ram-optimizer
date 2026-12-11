@@ -187,6 +187,10 @@ fn run(args: &Args) -> Result<(), slint::PlatformError> {
         task_manager.set_processes(ModelRc::from(state.process_rows.clone()));
         task_manager.set_startup(ModelRc::from(state.startup_items.clone()));
         task_manager.set_lockers(ModelRc::from(state.locker_rows.clone()));
+        task_manager.set_heat(ModelRc::from(state.heat_rows.clone()));
+        task_manager.set_mem_slices(ModelRc::from(state.memory_slices.clone()));
+        task_manager.set_mem_processes(ModelRc::from(state.memory_processes.clone()));
+        task_manager.set_chart_series(ModelRc::from(state.chart_series.clone()));
     }
     task_manager.set_standalone(standalone);
     task_manager.set_elevated(cfg!(windows) && !demo && is_elevated());
@@ -298,7 +302,8 @@ fn run(args: &Args) -> Result<(), slint::PlatformError> {
 
     if let Some(path) = &args.unlock {
         let task_manager = ui.global::<TaskManager>();
-        task_manager.set_tab(2);
+        // The Unlock a file tab.
+        task_manager.set_tab(4);
         task_manager.set_unlock_path(path.as_str().into());
         let mut state = state.borrow_mut();
         state.find_lockers(vec![path.clone()]);
@@ -552,6 +557,90 @@ fn wire_task_manager(ui: &AppWindow, state: &Rc<RefCell<State>>) -> slint::Timer
             }
         }));
         task_manager.on_run_task(move |_| run());
+    }
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        task_manager.on_set_efficiency(move |name, on| {
+            state.borrow_mut().set_efficiency(&name, on);
+            redraw();
+        });
+    }
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        task_manager.on_set_remember(move |name, on| {
+            state.borrow_mut().set_remembered(&name, on);
+            redraw();
+        });
+    }
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        task_manager.on_set_limit(move |name, tenths| {
+            let cap = (tenths > 0).then(|| tenths as u64 * GIB / 10);
+            state.borrow_mut().set_limit(&name, cap);
+            redraw();
+        });
+    }
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        task_manager.on_restart_app(move |name| {
+            state.borrow_mut().restart(&name);
+            redraw();
+        });
+    }
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        task_manager.on_mem_act(move |key| {
+            if key == "more" {
+                // A shortcut: the Apps tab, biggest first.
+                if let Some(ui) = ui_weak.upgrade() {
+                    let tm = ui.global::<TaskManager>();
+                    tm.set_tab(0);
+                    tm.set_sort_column(1);
+                    tm.set_sort_desc(true);
+                    tm.set_mem_selected("".into());
+                }
+            } else {
+                state.borrow_mut().memory_action(&key);
+            }
+            redraw();
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        task_manager.on_mem_hover(move |ring, fraction| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let tm = ui.global::<TaskManager>();
+            let Ok(state) = state.try_borrow() else { return };
+            match view::memory_hover(&state, ring, fraction) {
+                Some((key, value, detail)) => {
+                    tm.set_mem_hover_value(value.into());
+                    tm.set_mem_hover_detail(detail.into());
+                    tm.set_mem_hovered(key.into());
+                }
+                None => tm.set_mem_hovered("".into()),
+            }
+        });
+    }
+    {
+        let redraw = act(Box::new(|_, _| {}));
+        let state = state.clone();
+        task_manager.on_chart_pin(move |name| {
+            {
+                let mut state = state.borrow_mut();
+                let name = name.to_string();
+                if !state.chart_pins.remove(&name) {
+                    state.chart_pins.insert(name);
+                }
+            }
+            redraw();
+        });
     }
     task_manager.on_find_lockers(act(Box::new(|state, ui| {
         let path = ui.global::<TaskManager>().get_unlock_path().to_string();

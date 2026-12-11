@@ -12,15 +12,18 @@ use ram_core::closing::{CloseState, CloseTracker};
 use ram_core::fixes::{self, Action};
 use ram_core::game::{Detection, GameDetector, GameMode};
 use ram_core::history::LongHistory;
-use ram_core::settings::Settings;
+use ram_core::breakdown::{self, Caution};
+use ram_core::settings::{AppRule, Settings};
 use ram_core::trend::GrowthTracker;
 use ram_core::{
     format_size, trim_background, trim_idle, AppUsage, Locker, MemorySnapshot, MemorySource, Priority, StartupEntry,
-    MIB,
+    SystemStats, MIB,
 };
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
-use crate::{AppRow, FindingRow, GamingRow, LockerRow, ProcessRow, StartupItem, StartupRow, TaskRow};
+use crate::{
+    AppRow, ChartSeries, FindingRow, GamingRow, HeatRow, LockerRow, MemorySlice, ProcessRow, StartupItem, StartupRow, TaskRow,
+};
 
 /// Samples in the one-minute history (one per second).
 pub const RECENT_LEN: usize = 60;
@@ -32,7 +35,8 @@ pub const RESORT_EVERY: Duration = Duration::from_secs(5);
 /// An app that exits stays in the list, dimmed, this long.
 const GONE_FOR: Duration = Duration::from_secs(5);
 /// Samples kept for the charts and trend lines: one a second, 2 minutes.
-pub const CHART_LEN: usize = 120;
+/// Thirty minutes, one sample a second: the charts' longest range.
+pub const CHART_LEN: usize = 1800;
 
 /// "2 apps are using it:", or that nothing is.
 fn locker_summary(count: usize) -> String {
@@ -52,6 +56,9 @@ pub struct State {
     pub settings: Settings,
     pub snap: MemorySnapshot,
     pub apps: Vec<AppUsage>,
+    /// Everything running, for the task manager: `apps` plus small apps,
+    /// Windows' own processes and ones we can't read.
+    pub all_apps: Vec<AppUsage>,
     /// App names in the order the list shows them.
     order: Vec<String>,
     last_sort: Option<Instant>,
@@ -62,6 +69,8 @@ pub struct State {
     pub app_history: HashMap<String, VecDeque<u64>>,
     pub app_cpu_history: HashMap<String, VecDeque<f32>>,
     pub cpu_history: VecDeque<f32>,
+    /// Temperatures, clock, GPU memory, disk, battery; read once a second.
+    pub stats: SystemStats,
     pub ram_history: VecDeque<u64>,
     pub growth: GrowthTracker,
     /// Used-RAM ratio, one sample per second, oldest first.
@@ -90,6 +99,13 @@ pub struct State {
     pub process_rows: Rc<VecModel<ProcessRow>>,
     pub startup_items: Rc<VecModel<StartupItem>>,
     pub locker_rows: Rc<VecModel<LockerRow>>,
+    pub heat_rows: Rc<VecModel<HeatRow>>,
+    pub memory_slices: Rc<VecModel<MemorySlice>>,
+    /// The selected app's processes: the pie's inner ring.
+    pub memory_processes: Rc<VecModel<MemorySlice>>,
+    /// Apps whose own line is shown on the charts.
+    pub chart_pins: HashSet<String>,
+    pub chart_series: Rc<VecModel<ChartSeries>>,
     /// Latest "what's using this file?" search: what it found, and a line
     /// saying so (or why it couldn't look).
     pub lockers: Vec<Locker>,
@@ -102,6 +118,8 @@ pub struct State {
     pub task_sorted: Option<(Instant, i32, bool, String)>,
     /// Each app's own icon, loaded once (`None`: it has none).
     pub icons: HashMap<String, Option<Image>>,
+    /// Running apps whose remembered settings were already applied this run.
+    ruled: HashSet<String>,
     pub startup_rows: Rc<VecModel<StartupRow>>,
     pub gaming_rows: Rc<VecModel<GamingRow>>,
     pub finding_rows: Rc<VecModel<FindingRow>>,
@@ -117,12 +135,14 @@ impl State {
         let mut state = Self {
             snap: source.snapshot(),
             apps: source.apps(),
+            all_apps: Vec::new(),
             order: Vec::new(),
             last_sort: None,
             gone: Vec::new(),
             app_history: HashMap::new(),
             app_cpu_history: HashMap::new(),
             cpu_history: VecDeque::with_capacity(CHART_LEN),
+            stats: SystemStats::default(),
             ram_history: VecDeque::with_capacity(CHART_LEN),
             // Read now so app rows can say which apps start with Windows.
             startup: source.startup_entries(),
@@ -147,6 +167,11 @@ impl State {
             process_rows: Rc::new(VecModel::default()),
             startup_items: Rc::new(VecModel::default()),
             locker_rows: Rc::new(VecModel::default()),
+            heat_rows: Rc::new(VecModel::default()),
+            memory_slices: Rc::new(VecModel::default()),
+            memory_processes: Rc::new(VecModel::default()),
+            chart_pins: HashSet::new(),
+            chart_series: Rc::new(VecModel::default()),
             lockers: Vec::new(),
             unlock_paths: Vec::new(),
             unlock_message: String::new(),
@@ -154,6 +179,7 @@ impl State {
             task_order: Vec::new(),
             task_sorted: None,
             icons: HashMap::new(),
+            ruled: HashSet::new(),
             startup_rows: Rc::new(VecModel::default()),
             gaming_rows: Rc::new(VecModel::default()),
             finding_rows: Rc::new(VecModel::default()),
@@ -187,10 +213,16 @@ impl State {
         let now = Instant::now();
         self.snap = self.source.snapshot();
         let previous = std::mem::replace(&mut self.apps, self.source.apps());
+        self.all_apps = self.source.all_apps();
+        if self.all_apps.is_empty() {
+            self.all_apps = self.apps.clone();
+        }
         self.update_order(previous, now);
         self.load_icons();
+        self.apply_rules();
         if record {
             self.record_charts();
+            self.stats = self.source.system_stats();
         }
         for (name, bytes) in self.closing.update(&self.apps, now) {
             self.force_if_ignored.remove(&name);
@@ -452,14 +484,123 @@ impl State {
 
     pub fn set_priority(&mut self, name: &str, priority: Priority) {
         match self.source.set_priority(name, priority) {
-            Ok(()) => self.set_status(match priority {
-                Priority::Low => format!("{name} now gives way to other apps"),
-                Priority::Normal => format!("{name} is back to normal priority"),
-                Priority::High => format!("{name} now goes first when the PC is busy"),
-            }),
+            Ok(()) => {
+                self.set_status(match priority {
+                    Priority::Low => format!("{name} now gives way to other apps"),
+                    Priority::Normal => format!("{name} is back to normal priority"),
+                    Priority::High => format!("{name} now goes first when the PC is busy"),
+                });
+                self.update_rule(name, |rule| rule.priority = priority);
+            }
             Err(err) => self.set_status(err),
         }
         self.poll(false);
+    }
+
+    /// Efficiency mode: the app keeps running, throttled to save power.
+    pub fn set_efficiency(&mut self, name: &str, on: bool) {
+        match self.source.set_efficiency(name, on) {
+            Ok(()) => {
+                self.set_status(if on {
+                    format!("{name} is in efficiency mode")
+                } else {
+                    format!("{name} runs at full speed again")
+                });
+                self.update_rule(name, |rule| rule.efficient = on);
+            }
+            Err(err) => self.set_status(err),
+        }
+        self.poll(false);
+    }
+
+    /// The Memory tab's button for a slice. Safety is checked again here, not
+    /// just on screen: Windows' own parts are never ended, and File Explorer
+    /// is only ever restarted.
+    pub fn memory_action(&mut self, key: &str) {
+        if key == "cache" {
+            match self.source.clear_standby() {
+                Ok(()) => self.set_status("Cleared the cache. Apps may load a little slower for a bit."),
+                Err(err) => self.set_status(err),
+            }
+            self.poll(false);
+            return;
+        }
+        let Some(name) = key.strip_prefix("app:") else { return };
+        let Some(app) = self.all_apps.iter().find(|a| a.name == name).cloned() else {
+            self.set_status(format!("{name} isn't running anymore"));
+            return;
+        };
+        match breakdown::caution(&app) {
+            Caution::Blocked(reason) => self.set_status(reason),
+            Caution::RestartOnly(_) => self.restart(name),
+            Caution::Warn(_) | Caution::Normal => self.close(name),
+        }
+    }
+
+    /// Ends the app and starts it again.
+    pub fn restart(&mut self, name: &str) {
+        match self.source.restart(name) {
+            Ok(()) => self.set_status(format!("Restarted {name}")),
+            Err(err) => self.set_status(err),
+        }
+        self.ruled.remove(name);
+        self.poll(false);
+    }
+
+    /// "Remember for this app": keep its priority and efficiency mode, and
+    /// apply them every time it starts. Off forgets them.
+    pub fn set_remembered(&mut self, name: &str, remember: bool) {
+        if remember {
+            let app = self.apps.iter().find(|a| a.name == name);
+            let rule = AppRule {
+                priority: app.map_or(Priority::Normal, |a| a.priority),
+                efficient: app.is_some_and(|a| a.efficient),
+            };
+            self.settings.rules.insert(name.to_string(), rule);
+            self.ruled.insert(name.to_string());
+            self.set_status(format!("{name} keeps these settings from now on"));
+        } else {
+            self.settings.rules.remove(name);
+            self.set_status(format!("{name}'s settings won't be kept"));
+        }
+        self.save_settings();
+    }
+
+    /// Changes the remembered settings of an app, if it has any.
+    fn update_rule(&mut self, name: &str, change: impl FnOnce(&mut AppRule)) {
+        if let Some(rule) = self.settings.rules.get_mut(name) {
+            change(rule);
+            self.save_settings();
+        }
+    }
+
+    /// Applies remembered settings to apps that just started.
+    fn apply_rules(&mut self) {
+        let running: HashSet<String> = self.apps.iter().map(|a| a.name.clone()).collect();
+        self.ruled.retain(|name| running.contains(name));
+        let due: Vec<(String, AppRule)> = self
+            .settings
+            .rules
+            .iter()
+            .filter(|(name, _)| running.contains(*name) && !self.ruled.contains(*name))
+            .map(|(name, rule)| (name.clone(), *rule))
+            .collect();
+        for (name, rule) in due {
+            // Marked applied even if Windows refuses, so it isn't retried
+            // every second; the next start tries again.
+            self.ruled.insert(name.clone());
+            let priority_set = rule.priority != Priority::Normal && self.source.set_priority(&name, rule.priority).is_ok();
+            let efficiency_set = rule.efficient && self.source.set_efficiency(&name, true).is_ok();
+            // The lists were read just before; show the change now, not next second.
+            for app in self.apps.iter_mut().chain(self.all_apps.iter_mut()).filter(|a| a.name == name) {
+                if priority_set {
+                    app.priority = rule.priority;
+                }
+                if efficiency_set {
+                    app.efficient = true;
+                }
+            }
+        }
     }
 
     /// Starts a program, folder, document or website. True when it started.
@@ -596,6 +737,11 @@ impl State {
         let mut errors = Vec::new();
         let lockers = std::mem::take(&mut self.lockers);
         for locker in lockers {
+            // Windows' own processes stay; they're listed so you know.
+            if locker.system {
+                self.lockers.push(locker);
+                continue;
+            }
             if let Err(err) = self.source.end_process(locker.pid) {
                 errors.push(err);
                 self.lockers.push(locker);
@@ -745,6 +891,58 @@ mod tests {
         state.set_priority("Discord", Priority::Low);
         assert_eq!(state.apps.iter().find(|a| a.name == "Discord").unwrap().priority, Priority::Low);
         assert!(state.status.as_ref().is_some_and(|(m, _)| m == "Discord now gives way to other apps"));
+    }
+
+    #[test]
+    fn remembered_settings_come_back_when_the_app_starts() {
+        let mut state = state();
+        state.set_efficiency("Chrome", true);
+        state.set_remembered("Chrome", true);
+        state.set_priority("Chrome", Priority::Low);
+        let rule = state.settings.rules["Chrome"];
+        assert_eq!((rule.priority, rule.efficient), (Priority::Low, true), "changes update the rule");
+
+        // Restarting resets the app; the rule puts the settings back.
+        state.restart("Chrome");
+        state.set_efficiency("Chrome", false);
+        state.update_rule("Chrome", |r| r.efficient = true);
+        state.ruled.clear();
+        state.poll(false);
+        assert!(state.apps.iter().find(|a| a.name == "Chrome").unwrap().efficient);
+
+        state.set_remembered("Chrome", false);
+        assert!(!state.settings.rules.contains_key("Chrome"));
+    }
+
+    #[test]
+    fn the_task_manager_sees_everything_but_only_apps_are_acted_on() {
+        let mut state = state();
+        state.poll(false);
+        let has = |list: &[AppUsage], f: fn(&AppUsage) -> bool| list.iter().any(f);
+        assert!(has(&state.all_apps, |a| a.system), "Windows processes are listed");
+        assert!(has(&state.all_apps, |a| a.restricted), "admin-only apps are listed");
+        assert!(has(&state.all_apps, |a| a.bytes < 25 * MIB && !a.restricted), "small apps are listed");
+        assert!(!has(&state.apps, |a| a.system || a.restricted), "nothing system or unreadable is acted on");
+    }
+
+    #[test]
+    fn the_memory_tab_never_ends_windows_or_explorer() {
+        let mut state = state();
+        state.poll(false);
+        let running = |state: &State, name: &str| state.all_apps.iter().any(|a| a.name == name);
+
+        state.memory_action("app:Service Host");
+        assert!(running(&state, "Service Host"), "Windows processes are never ended");
+        assert!(state.status.as_ref().is_some_and(|(m, _)| m.contains("crash")));
+
+        state.memory_action("app:Explorer");
+        assert!(running(&state, "Explorer"), "Explorer is restarted, not ended");
+
+        state.memory_action("app:Spotify");
+        assert!(!running(&state, "Spotify"), "an ordinary app is ended");
+
+        state.memory_action("app:Not Running");
+        assert!(state.status.as_ref().is_some_and(|(m, _)| m.contains("isn't running")));
     }
 
     #[test]

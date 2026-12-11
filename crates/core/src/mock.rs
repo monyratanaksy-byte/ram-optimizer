@@ -4,11 +4,26 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::{
-    AppProcess, AppUsage, Locker, LockerSearch, MemorySnapshot, MemorySource, Priority, StartupEntry, GIB, MIB,
+    AppProcess, AppUsage, Battery, Locker, LockerSearch, MemorySnapshot, MemorySource, Priority, Signature,
+    StartupEntry, SystemStats, GIB, MIB,
 };
 
 /// Demo apps that "hold" any file you check.
 const MOCK_LOCKERS: [&str; 2] = ["Discord", "Explorer"];
+
+/// Made-up GPU memory use per demo app, in MB.
+fn demo_vram(app: &str) -> u64 {
+    match app {
+        "Chrome" => 420,
+        "Discord" => 160,
+        "Visual Studio Code" => 180,
+        "Teams" => 120,
+        "Steam" => 90,
+        "Spotify" => 60,
+        "Explorer" => 30,
+        _ => 0,
+    }
+}
 
 /// A stable, made-up process ID for an app's `index`th process (from 1).
 fn mock_pid(app: &str, index: u32) -> u32 {
@@ -36,16 +51,27 @@ struct MockApp {
     disk: f64,
 }
 
-/// What each demo app is like beyond its memory: window on screen, network
-/// connections, disk KB/s, and whether it has frozen ("Not responding").
-const DEMO_TRAITS: &[(&str, bool, u32, u64, bool)] = &[
-    ("Chrome", true, 38, 1_200, false),
-    ("Steam", false, 6, 40, false),
-    ("Discord", false, 4, 15, false),
-    ("Visual Studio Code", true, 3, 300, false),
-    ("Teams", true, 2, 5, true),
-    ("Spotify", false, 5, 80, false),
-    ("Explorer", true, 0, 2, false),
+/// What a demo app is like beyond its memory.
+struct DemoTraits {
+    name: &'static str,
+    has_window: bool,
+    connections: u32,
+    disk_kb: u64,
+    not_responding: bool,
+    gpu: f32,
+    minutes_running: u64,
+    /// Who signed it; empty for unsigned.
+    signer: &'static str,
+}
+
+const DEMO_TRAITS: &[DemoTraits] = &[
+    DemoTraits { name: "Chrome", has_window: true, connections: 38, disk_kb: 1_200, not_responding: false, gpu: 4.0, minutes_running: 185, signer: "Google LLC" },
+    DemoTraits { name: "Steam", has_window: false, connections: 6, disk_kb: 40, not_responding: false, gpu: 0.5, minutes_running: 410, signer: "Valve Corp." },
+    DemoTraits { name: "Discord", has_window: false, connections: 4, disk_kb: 15, not_responding: false, gpu: 1.5, minutes_running: 410, signer: "Discord Inc." },
+    DemoTraits { name: "Visual Studio Code", has_window: true, connections: 3, disk_kb: 300, not_responding: false, gpu: 1.0, minutes_running: 95, signer: "Microsoft Corporation" },
+    DemoTraits { name: "Teams", has_window: true, connections: 2, disk_kb: 5, not_responding: true, gpu: 0.0, minutes_running: 410, signer: "Microsoft Corporation" },
+    DemoTraits { name: "Spotify", has_window: false, connections: 5, disk_kb: 80, not_responding: false, gpu: 0.3, minutes_running: 64, signer: "" },
+    DemoTraits { name: "Explorer", has_window: true, connections: 0, disk_kb: 2, not_responding: false, gpu: 0.2, minutes_running: 2_880, signer: "Microsoft Windows" },
 ];
 
 pub struct MockSource {
@@ -59,6 +85,8 @@ pub struct MockSource {
     startup: Vec<StartupEntry>,
     rng: u64,
     last_drift: Instant,
+    /// When the demo "PC" started, for uptime.
+    booted: Instant,
 }
 
 impl Default for MockSource {
@@ -71,24 +99,27 @@ impl MockSource {
     pub fn new() -> Self {
         let app = |name: &str, mib: u64, idle_minutes: Option<u32>, cpu: f32, processes: u32| MockApp {
             usage: {
-                let traits = DEMO_TRAITS.iter().find(|t| t.0 == name);
+                let traits = DEMO_TRAITS.iter().find(|t| t.name == name);
                 AppUsage {
                     name: name.to_string(),
                     bytes: mib * MIB,
                     cpu,
                     processes,
                     idle_minutes,
-                    has_window: traits.is_none_or(|t| t.1),
-                    connections: traits.map_or(0, |t| t.2),
-                    disk_per_sec: traits.map_or(0, |t| t.3 * 1024),
-                    not_responding: traits.is_some_and(|t| t.4),
+                    has_window: traits.is_none_or(|t| t.has_window),
+                    connections: traits.map_or(0, |t| t.connections),
+                    disk_per_sec: traits.map_or(0, |t| t.disk_kb * 1024),
+                    not_responding: traits.is_some_and(|t| t.not_responding),
+                    gpu: traits.map_or(0.0, |t| t.gpu),
+                    running_secs: traits.map_or(0, |t| t.minutes_running * 60),
+                    vram: demo_vram(name) * MIB,
                     ..Default::default()
                 }
             },
             base: (mib * MIB) as f64,
             natural: (mib * MIB) as f64,
             cpu,
-            disk: DEMO_TRAITS.iter().find(|t| t.0 == name).map_or(0.0, |t| (t.3 * 1024) as f64),
+            disk: DEMO_TRAITS.iter().find(|t| t.name == name).map_or(0.0, |t| (t.disk_kb * 1024) as f64),
         };
         Self {
             total: 32 * GIB,
@@ -123,6 +154,7 @@ impl MockSource {
             .collect(),
             rng: 0x2545_F491_4F6C_DD1D,
             last_drift: Instant::now(),
+            booted: Instant::now() - Duration::from_secs(2 * 86_400 + 5 * 3600),
         }
     }
 
@@ -163,9 +195,14 @@ impl MockSource {
             }
             app.base += (app.natural - app.base) * REGROW;
             app.usage.bytes = (app.base * (1.0 + jitter)) as u64;
+            app.usage.running_secs += 1;
             if app.usage.paused {
                 app.usage.cpu = 0.0;
                 app.usage.disk_per_sec = 0;
+            } else if app.usage.efficient {
+                // Throttled: a fraction of its usual CPU.
+                app.usage.cpu = app.cpu * 0.2;
+                app.usage.disk_per_sec = (app.disk * 0.5) as u64;
             } else {
                 app.usage.cpu = (app.cpu * (1.0 + jitter as f32 * 60.0)).max(0.0);
                 app.usage.disk_per_sec = (app.disk * (1.0 + jitter * 80.0)).max(0.0) as u64;
@@ -201,6 +238,34 @@ impl MemorySource for MockSource {
             .collect();
         apps.sort_by_key(|a| std::cmp::Reverse(a.bytes));
         apps
+    }
+
+    /// The demo apps plus what a real PC also runs: small tray apps, an app
+    /// running as administrator, and Windows' own processes.
+    fn all_apps(&mut self) -> Vec<AppUsage> {
+        let extra = |name: &str, mib: u64, processes: u32, has_window: bool, system: bool, restricted: bool| AppUsage {
+            name: name.to_string(),
+            bytes: if restricted { 0 } else { mib * MIB },
+            processes,
+            has_window,
+            system,
+            restricted,
+            ..Default::default()
+        };
+        let mut all = self.apps();
+        all.extend([
+            extra("OneDrive", 22, 1, false, false, false),
+            extra("NVIDIA Container", 18, 2, false, false, false),
+            extra("Logitech G Hub", 12, 3, false, false, false),
+            extra("Razer Synapse", 0, 2, false, false, true),
+            extra("Service Host", 410, 64, false, true, false),
+            extra("Desktop Window Manager", 140, 1, false, true, false),
+            extra("Search", 85, 1, false, true, false),
+            extra("Runtime Broker", 31, 6, false, true, false),
+            extra("Antimalware Service", 0, 1, false, true, true),
+        ]);
+        all.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+        all
     }
 
     fn trim(&mut self, name: &str) -> Result<u64, String> {
@@ -273,6 +338,27 @@ impl MemorySource for MockSource {
         Ok(())
     }
 
+    fn set_efficiency(&mut self, app: &str, on: bool) -> Result<(), String> {
+        let index = self.index(app)?;
+        self.apps[index].usage.efficient = on;
+        Ok(())
+    }
+
+    fn publisher(&mut self, app: &str) -> Option<Signature> {
+        let signer = DEMO_TRAITS.iter().find(|t| t.name == app)?.signer;
+        Some(if signer.is_empty() { Signature::Unsigned } else { Signature::Signed(signer.to_string()) })
+    }
+
+    /// Like a real restart: the app starts over, fresh.
+    fn restart(&mut self, app: &str) -> Result<(), String> {
+        let index = self.index(app)?;
+        let restarted = &mut self.apps[index];
+        restarted.usage.running_secs = 0;
+        restarted.usage.paused = false;
+        restarted.base = restarted.natural * 0.6;
+        Ok(())
+    }
+
     fn set_priority(&mut self, app: &str, priority: Priority) -> Result<(), String> {
         let index = self.index(app)?;
         self.apps[index].usage.priority = priority;
@@ -280,6 +366,28 @@ impl MemorySource for MockSource {
     }
 
     /// The apps' CPU plus a little for Windows itself.
+    /// Readings that move with the load, like a real PC's.
+    fn system_stats(&mut self) -> SystemStats {
+        let cpu: f32 = self.apps.iter().map(|a| a.usage.cpu).sum();
+        let gpu: f32 = self.apps.iter().map(|a| a.usage.gpu).sum::<f32>().min(100.0);
+        let wobble = self.next_unit() as f32;
+        SystemStats {
+            cpu_temp: Some(41.0 + cpu * 0.6 + wobble),
+            cpu_mhz: Some(3_150 + (cpu * 20.0) as u32),
+            cpu_base_mhz: Some(2_900),
+            gpu_temp: Some(46.0 + gpu * 1.5 + wobble),
+            gpu_hot_at: Some(83.0),
+            gpu_fan_rpm: Some(1_180 + (gpu * 40.0) as u32),
+            gpu_usage: gpu,
+            vram_used: Some(self.apps.iter().map(|a| a.usage.vram).sum::<u64>() + 600 * MIB),
+            vram_total: Some(8 * GIB),
+            disk_free: Some(212 * GIB),
+            disk_total: Some(476 * GIB),
+            battery: Some(Battery { percent: 76, charging: false, minutes_left: Some(190) }),
+            uptime_secs: self.booted.elapsed().as_secs(),
+        }
+    }
+
     fn cpu_usage(&mut self) -> f32 {
         let apps: f32 = self.apps.iter().map(|a| a.usage.cpu).sum();
         let system = 3.0 + self.next_unit() as f32 * 4.0;
@@ -305,7 +413,7 @@ impl MemorySource for MockSource {
             .into_iter()
             .find(|name| self.processes(name).iter().any(|p| p.pid == pid))
             .unwrap_or_else(|| format!("Process {pid}"));
-        Locker { pid, restart: app == "Explorer", app }
+        Locker { pid, restart: app == "Explorer", system: false, app }
     }
 
     fn end_process(&mut self, pid: u32) -> Result<String, String> {

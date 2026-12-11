@@ -5,6 +5,7 @@
 
 pub mod alerts;
 pub mod auto;
+pub mod breakdown;
 pub mod checkup;
 pub mod closing;
 pub mod fixes;
@@ -101,6 +102,65 @@ pub struct AppUsage {
     /// Paused by RAM Optimizer: it uses no CPU until resumed.
     pub paused: bool,
     pub priority: Priority,
+    /// Share of the GPU it's using, 0 to 100.
+    pub gpu: f32,
+    /// In efficiency mode (Windows 11's green leaf): throttled to save power.
+    pub efficient: bool,
+    /// Seconds since its oldest process started.
+    pub running_secs: u64,
+    /// Part of Windows itself (services, `svchost`, `dwm`...): shown, never
+    /// changed, since ending some of them crashes the PC.
+    pub system: bool,
+    /// Windows wouldn't let us read it (it runs as administrator or is
+    /// protected), so its numbers are unknown.
+    pub restricted: bool,
+    /// Dedicated GPU memory (VRAM) it's using.
+    pub vram: u64,
+}
+
+/// The whole PC's hardware readings. `None` means this PC doesn't report it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SystemStats {
+    /// From Windows' own thermal sensor (ACPI thermal zone). On most PCs this
+    /// reads the board near the CPU, not the chip itself: Windows has no safe
+    /// way to read the CPU's own sensor without a kernel driver.
+    pub cpu_temp: Option<f32>,
+    /// Current and base clock speed.
+    pub cpu_mhz: Option<u32>,
+    pub cpu_base_mhz: Option<u32>,
+    /// From the graphics driver, the same source Windows Task Manager uses.
+    pub gpu_temp: Option<f32>,
+    /// The temperature where the GPU starts slowing itself down.
+    pub gpu_hot_at: Option<f32>,
+    pub gpu_fan_rpm: Option<u32>,
+    /// Whole-GPU use, 0 to 100.
+    pub gpu_usage: f32,
+    pub vram_used: Option<u64>,
+    pub vram_total: Option<u64>,
+    /// The Windows drive (C:).
+    pub disk_free: Option<u64>,
+    pub disk_total: Option<u64>,
+    pub battery: Option<Battery>,
+    /// Since Windows started.
+    pub uptime_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Battery {
+    pub percent: u8,
+    pub charging: bool,
+    /// Time left on battery, when Windows knows it.
+    pub minutes_left: Option<u32>,
+}
+
+/// Who published an app, from its executable's digital signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Signature {
+    /// Signed, and Windows trusts the signature: the publisher's name.
+    Signed(String),
+    /// Not signed (or the signature isn't valid). Not proof of malware, but
+    /// worth a second look if you don't know the app.
+    Unsigned,
 }
 
 /// How much CPU time Windows gives an app when the PC is busy.
@@ -110,6 +170,26 @@ pub enum Priority {
     #[default]
     Normal,
     High,
+}
+
+impl Priority {
+    /// Name used in the settings file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Priority::Low => "low",
+            Priority::Normal => "normal",
+            Priority::High => "high",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "low" => Some(Priority::Low),
+            "normal" => Some(Priority::Normal),
+            "high" => Some(Priority::High),
+            _ => None,
+        }
+    }
 }
 
 /// An app's icon: 8-bit RGBA pixels, row by row from the top.
@@ -156,6 +236,8 @@ pub struct Locker {
     /// It's the Windows shell (File Explorer): it can't just be ended, since
     /// it runs the taskbar, but restarting it lets go of the file.
     pub restart: bool,
+    /// Part of Windows itself: shown so you know, but never ended.
+    pub system: bool,
 }
 
 /// Finds the IDs of processes holding any of these files or folders open.
@@ -178,8 +260,14 @@ pub struct StartupEntry {
 
 pub trait MemorySource {
     fn snapshot(&mut self) -> MemorySnapshot;
-    /// Apps sorted largest first.
+    /// Apps sorted largest first: the ones worth acting on, without Windows'
+    /// own processes, tiny ones, or ones we can't read.
     fn apps(&mut self) -> Vec<AppUsage>;
+    /// Everything the latest [`MemorySource::apps`] scan found, for the task
+    /// manager: small apps, Windows processes and unreadable ones included.
+    fn all_apps(&mut self) -> Vec<AppUsage> {
+        Vec::new()
+    }
     /// Pushes an app's memory out of RAM; returns the bytes freed. Windows
     /// pages it back in when the app needs it again.
     fn trim(&mut self, app: &str) -> Result<u64, String>;
@@ -224,6 +312,23 @@ pub trait MemorySource {
     fn set_priority(&mut self, _app: &str, _priority: Priority) -> Result<(), String> {
         Err("Changing priority only works on Windows".into())
     }
+    /// Efficiency mode: Windows throttles the app (lower CPU speed, lowest
+    /// priority) so it saves power and stays out of the way, but keeps running.
+    fn set_efficiency(&mut self, _app: &str, _on: bool) -> Result<(), String> {
+        Err("Efficiency mode only works on Windows".into())
+    }
+    /// Who signed the app's executable. `None` when it can't be checked.
+    fn publisher(&mut self, _app: &str) -> Option<Signature> {
+        None
+    }
+    /// Ends the app and starts it again from the same executable.
+    fn restart(&mut self, _app: &str) -> Result<(), String> {
+        Err("Restarting apps only works on Windows".into())
+    }
+    /// Temperatures, clock speed, GPU memory, disk space, battery, uptime.
+    fn system_stats(&mut self) -> SystemStats {
+        SystemStats::default()
+    }
     /// The whole PC's CPU use since the previous call, 0 to 100.
     fn cpu_usage(&mut self) -> f32 {
         0.0
@@ -243,7 +348,7 @@ pub trait MemorySource {
     }
     /// Names a process the search found.
     fn locker(&mut self, pid: u32) -> Locker {
-        Locker { pid, app: format!("Process {pid}"), restart: false }
+        Locker { pid, app: format!("Process {pid}"), restart: false, system: false }
     }
     /// Ends one process, not the whole app (File Explorer is restarted
     /// instead). Returns what happened, for the status line.

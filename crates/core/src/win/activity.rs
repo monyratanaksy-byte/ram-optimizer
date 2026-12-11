@@ -10,6 +10,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB, TCP_TABLE_OWNER_PID_ALL,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows_sys::Win32::System::Performance::{PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhOpenQueryW};
 use windows_sys::Win32::System::Threading::GetSystemTimes;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindow, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, GW_OWNER,
@@ -125,5 +126,68 @@ impl SystemCpu {
             _ => 0.0,
         };
         usage.clamp(0.0, 100.0)
+    }
+}
+
+/// GPU use per process, from the same counters Windows Task Manager reads:
+/// one per GPU engine, named like `pid_1234_luid_..._engtype_3D`.
+pub struct GpuCounter {
+    query: isize,
+    counter: isize,
+}
+
+impl GpuCounter {
+    pub fn new() -> Option<Self> {
+        let mut query = 0;
+        if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 {
+            return None;
+        }
+        let path = super::wide("\\GPU Engine(*)\\Utilization Percentage");
+        let mut counter = 0;
+        if unsafe { PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) } != 0 {
+            unsafe { PdhCloseQuery(query) };
+            return None;
+        }
+        // Utilization is a rate: the first sample only sets the baseline.
+        unsafe { PdhCollectQueryData(query) };
+        Some(Self { query, counter })
+    }
+
+    /// Percent of the GPU each process used since the previous call. An app
+    /// busy on several engines (3D, video, copy) counts its busiest one,
+    /// like Task Manager.
+    pub fn sample(&self) -> HashMap<u32, f32> {
+        let mut usage: HashMap<u32, f32> = HashMap::new();
+        if unsafe { PdhCollectQueryData(self.query) } != 0 {
+            return usage;
+        }
+        for (name, percent) in super::hardware::formatted_array(self.counter) {
+            let Some(pid) = engine_pid(&name) else { continue };
+            let entry = usage.entry(pid).or_insert(0.0);
+            *entry = entry.max((percent as f32).clamp(0.0, 100.0));
+        }
+        usage
+    }
+}
+
+impl Drop for GpuCounter {
+    fn drop(&mut self) {
+        unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
+/// "pid_1234_luid_0x0_0x1_phys_0_eng_0_engtype_3D" -> 1234.
+pub(super) fn engine_pid(instance: &str) -> Option<u32> {
+    instance.strip_prefix("pid_")?.split('_').next()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_pid_from_gpu_engine_names() {
+        assert_eq!(engine_pid("pid_1234_luid_0x00000000_0x0000D1F6_phys_0_eng_0_engtype_3D"), Some(1234));
+        assert_eq!(engine_pid("_Total"), None);
     }
 }

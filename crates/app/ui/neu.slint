@@ -26,6 +26,11 @@ export global Palette {
     out property <[color]> series: dark
         ? [#7FA7D6, #E6A04A, #7CC796, #C192CB, #E58C8F]
         : [#4F7CAC, #D98A2B, #3E8A55, #9B5DA5, #C2555A];
+    // The RAM pie: five app colors, then other apps, Windows processes,
+    // Windows and drivers, compressed, cache, free (`view::slice_color`).
+    out property <[color]> slices: dark
+        ? [#7FA7D6, #E6A04A, #7CC796, #C192CB, #E58C8F, #9EA3AD, #6F8FA8, #5E6470, #8D9098, #4B4E56, #34363C]
+        : [#4F7CAC, #D98A2B, #3E8A55, #9B5DA5, #C2555A, #8A8F99, #6C8BA3, #6E7179, #9A9DA4, #C3C6CC, #DEE0E4];
 
     // Pressed-in wells: edge color, then progressively lighter copies.
     out property <color> inset-edge: dark ? #1C1D21 : #C3C6CC;

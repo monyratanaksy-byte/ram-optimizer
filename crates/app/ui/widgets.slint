@@ -78,40 +78,131 @@ export component AppBadge inherits Rectangle {
     }
 }
 
-// A live chart: one value over time, filled under the line, with the
-// selected app's share drawn over it. Rust draws the paths in pixels on the
-// plot's exact size (`view::CHART`), so nothing is stretched.
+// One app's own line on the live charts.
+export struct ChartSeries {
+    name: string,
+    // Index into Palette.series.
+    color: int,
+    // Drawn on the charts; `selected` also fills under it.
+    on: bool,
+    selected: bool,
+    cpu-line: string,
+    ram-line: string,
+    // Its values at the same points as the total (0 to 1 of the chart's top).
+    cpu: [float],
+    ram: [float],
+}
+
+// A live chart: one value over time, with gridlines, time labels, any app's
+// own line over it, and a readout of the exact values under the pointer.
+// Rust draws the paths in pixels on the plot's exact size (`view::CHART`), so
+// nothing is stretched, from the same points the readout reads.
 export component LiveChart inherits Rectangle {
     in property <string> title;
     in property <string> value;
     in property <string> line;
     in property <string> area;
-    // The selected app's part, and its name; empty when none is selected.
-    in property <string> overlay;
-    in property <string> overlay-label;
-    in property <string> scale;
+    // The total's points, 0 to 1 of `top`.
+    in property <[float]> points;
+    in property <[ChartSeries]> series;
+    // 0 CPU (top is 100%), 1 memory (top is `top` GB).
+    in property <int> which;
+    in property <float> top: 100;
+    in property <string> top-label;
+    in property <string> mid-label;
+    // Seconds between points, and the left edge's label ("5 min ago").
+    in property <int> step: 1;
+    in property <string> since;
     in property <length> plot-width: 300px;
-    in property <length> plot-height: 40px;
+    in property <length> plot-height: 72px;
 
-    height: 96px;
+    property <bool> hovering: touch.has-hover && root.points.length > 1;
+    property <int> count: max(2, root.points.length);
+    property <int> index: clamp(touch.mouse-x / plot.width * (root.count - 1) + 0.5, 0, root.count - 1);
+    property <length> index-x: root.index / (root.count - 1) * plot.width;
+
+    pure function level(v: float) -> length {
+        plot.height - clamp(v, 0, 1) * (plot.height - 2px)
+    }
+    // A value (0 to 1 of the top) the way people read it.
+    pure function amount(v: float) -> string {
+        if (root.which == 0) {
+            let percent = floor(v * 100 + 0.5);
+            return percent + "%";
+        }
+        let tenths = floor(v * root.top * 10 + 0.5);
+        if (tenths < 10) {
+            return floor(v * root.top * 1024 + 0.5) + " MB";
+        }
+        return floor(tenths / 10) + "." + mod(tenths, 10) + " GB";
+    }
+    pure function ago(points-back: int) -> string {
+        let seconds = points-back * root.step;
+        if (seconds <= 0) { return "now"; }
+        if (seconds < 60) { return seconds + " s ago"; }
+        if (mod(seconds, 60) == 0) { return floor(seconds / 60) + " min ago"; }
+        return floor(seconds / 60) + " min " + mod(seconds, 60) + " s ago";
+    }
+
+    height: 150px;
 
     Inset { width: root.width; height: root.height; radius: 22px; depth: 6px; }
 
     Text { x: 18px; y: 11px; text: root.title; font-size: 11px; color: Palette.ink-soft; }
-    Text { x: 18px; y: 25px; text: root.value; font-size: 17px; color: Palette.ink; }
     Text {
+        x: 18px;
+        y: 25px;
+        text: root.hovering ? root.amount(root.points[root.index]) : root.value;
+        font-size: 17px;
+        color: Palette.ink;
+    }
+    // Top right: when the pointer's on the chart, the time and each app's value.
+    VerticalLayout {
         x: root.width - self.width - 18px;
         y: 11px;
-        text: root.overlay-label != "" ? root.overlay-label : root.scale;
-        font-size: 11px;
-        color: root.overlay-label != "" ? Palette.accent : Palette.ink-faint;
+        width: root.width * 0.6;
+        spacing: 3px;
+        Text {
+            text: root.hovering ? root.ago(root.count - 1 - root.index) : "Hover for exact values";
+            font-size: 11px;
+            color: root.hovering ? Palette.ink : Palette.ink-faint;
+            horizontal-alignment: right;
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 10px;
+            for s in root.series : HorizontalLayout {
+                visible: s.on;
+                spacing: 4px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle { width: s.on ? 7px : 0; height: 7px; border-radius: 3.5px; background: Palette.series[s.color]; }
+                }
+                Text {
+                    text: !s.on ? "" : root.hovering ? root.amount(root.which == 0 ? s.cpu[root.index] : s.ram[root.index])
+                        : root.amount(root.which == 0 ? s.cpu[s.cpu.length - 1] : s.ram[s.ram.length - 1]);
+                    font-size: 11px;
+                    color: Palette.ink-soft;
+                }
+            }
+        }
     }
 
     plot := Rectangle {
         x: (root.width - root.plot-width) / 2;
-        y: root.height - root.plot-height - 8px;
+        y: 52px;
         width: root.plot-width;
         height: root.plot-height;
+
+        // Gridlines at the top, middle and bottom, labelled on the right.
+        for fraction in [1, 0.5, 0] : Rectangle {
+            y: root.level(fraction);
+            width: parent.width;
+            height: 1px;
+            background: Palette.ink.transparentize(0.92);
+        }
+        Text { x: parent.width - self.width; y: root.level(1) + 2px; text: root.top-label; font-size: 9px; color: Palette.ink-faint; }
+        Text { x: parent.width - self.width; y: root.level(0.5) + 2px; text: root.mid-label; font-size: 9px; color: Palette.ink-faint; }
 
         Path {
             width: parent.width;
@@ -132,16 +223,87 @@ export component LiveChart inherits Rectangle {
             stroke: Palette.ink-soft;
             stroke-width: 1.5px;
         }
-        if root.overlay != "" : Path {
+        for s in root.series : Path {
+            visible: s.on;
             width: parent.width;
             height: parent.height;
             viewbox-width: parent.width / 1px;
             viewbox-height: parent.height / 1px;
-            commands: root.overlay;
-            fill: Palette.accent.transparentize(0.75);
-            stroke: Palette.accent;
-            stroke-width: 1.5px;
+            commands: root.which == 0 ? s.cpu-line : s.ram-line;
+            fill: transparent;
+            stroke: Palette.series[s.color];
+            stroke-width: s.selected ? 2px : 1.5px;
         }
+
+        // Under the pointer: a guide line and a dot on each line.
+        if root.hovering : Rectangle {
+            x: root.index-x;
+            width: 1px;
+            height: parent.height;
+            background: Palette.ink.transparentize(0.6);
+        }
+        if root.hovering : Rectangle {
+            x: root.index-x - 3.5px;
+            y: root.level(root.points[root.index]) - 3.5px;
+            width: 7px;
+            height: 7px;
+            border-radius: 3.5px;
+            background: Palette.ink;
+        }
+        for s in root.series : Rectangle {
+            visible: root.hovering && s.on;
+            x: root.index-x - 3px;
+            y: root.level(root.which == 0 ? s.cpu[root.index] : s.ram[root.index]) - 3px;
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: Palette.series[s.color];
+        }
+
+        touch := TouchArea { mouse-cursor: crosshair; }
+    }
+
+    Text { x: plot.x; y: plot.y + plot.height + 5px; text: root.since; font-size: 10px; color: Palette.ink-faint; }
+    Text { x: plot.x + plot.width - self.width; y: plot.y + plot.height + 5px; text: "now"; font-size: 10px; color: Palette.ink-faint; }
+}
+
+// An app's toggle for drawing its own line on the charts.
+export component SeriesChip inherits Rectangle {
+    in property <string> text;
+    in property <color> dot;
+    in property <bool> on;
+    callback toggled;
+
+    height: 26px;
+    min-width: 40px;
+    border-radius: 13px;
+    background: root.on ? Palette.track : chip-touch.has-hover ? Palette.track.transparentize(0.5) : transparent;
+    border-width: 1px;
+    border-color: Palette.track;
+
+    chip-touch := TouchArea {
+        accessible-role: checkbox;
+        accessible-checked: root.on;
+        accessible-label: "Show " + root.text + " on the charts";
+        accessible-action-default => { root.toggled(); }
+        clicked => { root.toggled(); }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.on ? root.dot : transparent;
+                border-width: 1.5px;
+                border-color: root.dot;
+            }
+        }
+        Text { text: root.text; font-size: 11px; color: root.on ? Palette.ink : Palette.ink-soft; vertical-alignment: center; overflow: elide; }
     }
 }
 

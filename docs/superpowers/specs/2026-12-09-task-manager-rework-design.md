@@ -74,7 +74,24 @@ keeps a file from being deleted.
      SetPriorityClass (below/above normal), GetProcessIoCounters,
      GetExtendedTcpTable, GetSystemTimes and ShellExecute. Paused apps and
      changed priorities are restored when RAM Optimizer exits.
-5. **Motion: a container transform** (Material), tuned with Apple's
+5. **More from the research**, picked by the owner:
+   - **Efficiency mode** (Windows 11's green leaf): EcoQoS throttling at idle
+     priority.
+   - **Remember for this app** (Process Lasso's best-loved idea): priority
+     and efficiency saved as `rules=` in settings, reapplied whenever the app
+     starts.
+   - **RAM limit** in the details card, so limits are reachable after the
+     Top apps panel turns into the task manager.
+   - **GPU column** (GPU Engine counters, busiest engine per app).
+   - **Power column:** Task Manager's Very low to Very high scale, from CPU,
+     GPU and disk.
+   - **Publisher check:** WinVerifyTrust, offline only; Store apps count as
+     signed.
+   - **Restart:** end, wait for exit, start the same exe.
+   - **Uptime.**
+   - Everything changed is restored when RAM Optimizer exits, except
+     remembered rules.
+6. **Motion: a container transform** (Material), tuned with Apple's
    fluid-interface rules:
    - **Cut:** the Top apps panel becomes its own card (corners, shadow) while
      the main card closes up above it, leaving a gap.
@@ -91,6 +108,24 @@ keeps a file from being deleted.
      growing card, never re-laid-out per frame.
    - The window resizes only before opening and after closing. When there
      isn't room on the right, the window slides left first.
+
+7. **Show all apps:** Apps, Background processes and Windows processes
+   sections. Windows' own processes are shown but never ended (checked in the
+   core too, not just on screen); unreadable ones show "—".
+8. **Performance tab:** CPU (usage, clock, Windows' thermal sensor, labelled
+   honestly), GPU (usage, temperature and fan from the driver via D3DKMT),
+   memory, GPU memory, disk space, battery and uptime, plus "What's heating
+   your PC": each app's share of the CPU and GPU load.
+9. **Memory tab:** a pie of all of RAM that always adds up exactly (apps,
+   Windows processes, Windows and drivers, compressed, cache, free).
+   - Hover for exact sizes; the groups open into their own pie; a picked
+     app's processes show as an inner ring.
+   - Ending from here goes through `breakdown::caution`, checked again in
+     the core: Windows' parts are blocked, File Explorer only restarts,
+     security, work and driver apps warn and need a second click.
+10. **Interactive charts:** gridlines, time axis, 1/5/30 minute ranges
+    (30 minutes of history, averaged to at most 200 points), a hover
+    readout of the exact value and time, and per-app lines.
 
 ## Left to the builder
 

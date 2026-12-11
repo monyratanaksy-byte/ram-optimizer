@@ -9,11 +9,13 @@
 
 mod activity;
 pub mod autostart;
+mod hardware;
 mod checkup;
 pub mod instance;
 pub(crate) mod perf;
 pub mod registry;
 pub mod shell_menu;
+mod signature;
 mod startup;
 mod unlock;
 
@@ -54,7 +56,9 @@ use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessInformation, GetProcessIoCounters, GetProcessTimes, OpenProcess,
-    SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, IO_COUNTERS,
+    ProcessPowerThrottling, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS,
+    IDLE_PRIORITY_CLASS, IO_COUNTERS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     NORMAL_PRIORITY_CLASS, PROCESS_SUSPEND_RESUME, OpenProcessToken,
     ProcessMemoryPriority, QueryFullProcessImageNameW, SetProcessInformation,
     SetProcessWorkingSetSize, WaitForSingleObject, PROCESS_SYNCHRONIZE,
@@ -74,7 +78,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::limits::{Change, Limiter, ProcessUsage};
 use crate::{
-    AppProcess, AppUsage, Icon, Locker, LockerSearch, MemorySnapshot, MemorySource, Priority, StartupEntry, MIB,
+    AppProcess, AppUsage, Icon, Locker, LockerSearch, MemorySnapshot, MemorySource, Priority, Signature,
+    StartupEntry, SystemStats, MIB,
 };
 
 /// Background this long before an app counts as idle.
@@ -232,6 +237,11 @@ pub struct WindowsSource {
     last_scan: Option<Instant>,
     /// Apps shown in the latest scan.
     listed: HashSet<String>,
+    /// Every process from the latest scan, grouped like `apps`, for the task
+    /// manager.
+    all: Vec<AppUsage>,
+    /// Names in `all` that are part of Windows: never ended, paused or changed.
+    system_apps: HashSet<String>,
     /// CPU share of each process at the latest scan.
     process_cpu: HashMap<u32, f32>,
     /// Total bytes each process had read and written at the latest scan.
@@ -241,6 +251,14 @@ pub struct WindowsSource {
     /// Priorities we changed, put back to normal on exit.
     priorities: HashMap<String, Priority>,
     system_cpu: activity::SystemCpu,
+    gpu: Option<activity::GpuCounter>,
+    hardware: Option<hardware::Counters>,
+    /// Whole-GPU use from the latest scan.
+    gpu_total: f32,
+    /// Apps we put in efficiency mode, taken out of it on exit.
+    efficient: HashSet<String>,
+    /// Signature checks by executable path; they don't change while it runs.
+    signatures: HashMap<String, Signature>,
     /// Logical processors, to turn CPU time into a share of the whole PC.
     cpus: u32,
 }
@@ -273,11 +291,18 @@ impl WindowsSource {
             cpu_times: HashMap::new(),
             last_scan: None,
             listed: HashSet::new(),
+            all: Vec::new(),
+            system_apps: HashSet::new(),
             process_cpu: HashMap::new(),
             io_totals: HashMap::new(),
             paused: HashSet::new(),
             priorities: HashMap::new(),
             system_cpu: activity::SystemCpu::default(),
+            gpu: activity::GpuCounter::new(),
+            hardware: hardware::Counters::new(),
+            gpu_total: 0.0,
+            efficient: HashSet::new(),
+            signatures: HashMap::new(),
             cpus: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
         }
     }
@@ -345,7 +370,20 @@ impl MemorySource for WindowsSource {
         let windows = activity::window_states();
         let connections = activity::connections();
         let mut activity: HashMap<String, (bool, bool, u32)> = HashMap::new();
+        let gpu_by_pid = self.gpu.as_ref().map(activity::GpuCounter::sample).unwrap_or_default();
+        self.gpu_total = gpu_by_pid.values().sum::<f32>().min(100.0);
+        if let Some(hardware) = &self.hardware {
+            hardware.collect();
+        }
+        let vram_by_pid = self.hardware.as_ref().map(hardware::Counters::process_vram).unwrap_or_default();
+        let mut vram: HashMap<String, u64> = HashMap::new();
+        let mut gpu: HashMap<String, f32> = HashMap::new();
+        // Oldest process start of each app, as a FILETIME.
+        let mut started: HashMap<String, u64> = HashMap::new();
+        let now_filetime = filetime_now();
         let mut foreground_app = None;
+        let mut system_apps: HashSet<String> = HashSet::new();
+        let mut restricted: HashSet<String> = HashSet::new();
         self.groups.clear();
         self.memory.clear();
         self.running.clear();
@@ -358,14 +396,39 @@ impl MemorySource for WindowsSource {
                 self.compressed = process_memory(process.pid).map_or(0, |m| m.working_set);
                 continue;
             }
-            // A process never changes session, so ask Windows only once.
-            let session = *self.sessions.entry(process.pid).or_insert_with(|| session_of(process.pid));
-            if process.pid <= 4 || process.pid == self.own_pid || session == Some(0) {
+            if process.pid == 0 || process.pid == self.own_pid {
                 continue;
             }
-            let Some(name) = app_name(&process.exe) else { continue };
-            self.running.insert(name.clone());
-            let Some((memory, cpu, io)) = process_stats(process.pid) else { continue };
+            // A process never changes session, so ask Windows only once.
+            let session = *self.sessions.entry(process.pid).or_insert_with(|| session_of(process.pid));
+            // Windows' own: the kernel (pid 4), services (session 0) and the
+            // known system programs. Listed in the task manager, never touched.
+            let (name, system) = match app_name(&process.exe) {
+                Some(name) if process.pid > 4 && session != Some(0) => (name, false),
+                _ => (system_name(&process.exe), true),
+            };
+            if system {
+                system_apps.insert(name.clone());
+            } else {
+                self.running.insert(name.clone());
+            }
+            self.groups.entry(name.clone()).or_default().push(process.pid);
+            let Some((memory, cpu, io, created)) = process_stats(process.pid) else {
+                // Runs as administrator or is protected: list it, unread.
+                restricted.insert(name);
+                continue;
+            };
+            if created > 0 {
+                let oldest = started.entry(name.clone()).or_insert(created);
+                *oldest = (*oldest).min(created);
+            }
+            if let Some(&bytes) = vram_by_pid.get(&process.pid) {
+                *vram.entry(name.clone()).or_default() += bytes;
+            }
+            if let Some(&percent) = gpu_by_pid.get(&process.pid) {
+                let total = gpu.entry(name.clone()).or_default();
+                *total = (*total + percent).min(100.0);
+            }
             if let Some(&before) = self.io_totals.get(&process.pid) {
                 *io_used.entry(name.clone()).or_default() += io.saturating_sub(before);
             }
@@ -385,7 +448,6 @@ impl MemorySource for WindowsSource {
             if Some(process.pid) == foreground_pid {
                 foreground_app = Some(name.clone());
             }
-            self.groups.entry(name).or_default().push(process.pid);
             self.memory.insert(process.pid, memory);
         }
 
@@ -406,12 +468,13 @@ impl MemorySource for WindowsSource {
             }
         };
         self.process_cpu = pid_cpu_used.into_iter().map(|(pid, used)| (pid, share(used))).collect();
-        // Listed apps stay listed until they get clearly smaller, so an app
-        // hovering around the cutoff doesn't flicker in and out.
-        let listed = std::mem::take(&mut self.listed);
-        let mut apps: Vec<AppUsage> = totals
+        // Readable processes have totals; unreadable ones are listed at 0.
+        // A name can be both (an app with one admin helper): it counts as read.
+        restricted.retain(|name| !totals.contains_key(name));
+        let mut every: Vec<(String, u64)> = totals.into_iter().collect();
+        every.extend(restricted.iter().map(|name| (name.clone(), 0)));
+        let mut all: Vec<AppUsage> = every
             .into_iter()
-            .filter(|(name, bytes)| *bytes >= MIN_APP_BYTES || (listed.contains(name) && *bytes >= KEEP_APP_BYTES))
             .map(|(name, bytes)| {
                 let foreground = foreground_app.as_deref() == Some(name.as_str());
                 let since = self.last_foreground.get(&name).copied().unwrap_or(self.started);
@@ -425,18 +488,39 @@ impl MemorySource for WindowsSource {
                     has_window,
                     not_responding,
                     paused: self.paused.contains(&name),
+                    efficient: self.efficient.contains(&name),
+                    gpu: gpu.get(&name).copied().unwrap_or(0.0),
+                    running_secs: started
+                        .get(&name)
+                        .map_or(0, |&at| now_filetime.saturating_sub(at) / 10_000_000),
                     priority: self.priorities.get(&name).copied().unwrap_or_default(),
                     idle_minutes: idle.then_some((background_for.as_secs() / 60) as u32),
                     foreground,
                     cpu,
                     processes: self.groups.get(&name).map_or(0, |pids| pids.len() as u32),
+                    system: system_apps.contains(&name),
+                    vram: vram.get(&name).copied().unwrap_or(0),
+                    restricted: restricted.contains(&name),
                     name,
                     bytes,
                 }
             })
             .collect();
+        all.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+
+        // The list the rest of the app acts on: no Windows processes, nothing
+        // unreadable, nothing tiny. Listed apps stay listed until they get
+        // clearly smaller, so one hovering around the cutoff doesn't flicker.
+        let listed = std::mem::take(&mut self.listed);
+        let apps: Vec<AppUsage> = all
+            .iter()
+            .filter(|a| !a.system && !a.restricted)
+            .filter(|a| a.bytes >= MIN_APP_BYTES || (listed.contains(&a.name) && a.bytes >= KEEP_APP_BYTES))
+            .cloned()
+            .collect();
         self.listed = apps.iter().map(|a| a.name.clone()).collect();
-        apps.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+        self.system_apps = system_apps;
+        self.all = all;
         apps
     }
 
@@ -515,6 +599,9 @@ impl MemorySource for WindowsSource {
         }
         for app in self.paused.clone() {
             let _ = self.set_paused(&app, false);
+        }
+        for app in self.efficient.clone() {
+            let _ = self.set_efficiency(&app, false);
         }
         for app in self.priorities.keys().cloned().collect::<Vec<_>>() {
             let _ = self.set_priority(&app, Priority::Normal);
@@ -597,12 +684,16 @@ impl MemorySource for WindowsSource {
         startup::entries()
     }
 
+    fn all_apps(&mut self) -> Vec<AppUsage> {
+        self.all.clone()
+    }
+
     fn app_path(&mut self, app: &str) -> Option<String> {
         self.pids(app).ok()?.into_iter().find_map(process_path)
     }
 
     fn set_paused(&mut self, app: &str, paused: bool) -> Result<(), String> {
-        refuse_protected(app)?;
+        self.refuse_protected(app)?;
         let changed = self
             .pids(app)?
             .into_iter()
@@ -658,6 +749,102 @@ impl MemorySource for WindowsSource {
         self.system_cpu.sample()
     }
 
+    fn system_stats(&mut self) -> SystemStats {
+        let counters = self.hardware.as_ref();
+        let (cpu_mhz, cpu_base_mhz) = counters.map_or((None, None), hardware::Counters::cpu_mhz);
+        let gpu = hardware::gpu_sensors();
+        let (disk_free, disk_total) = hardware::disk_space();
+        SystemStats {
+            cpu_temp: counters.and_then(hardware::Counters::cpu_temp),
+            cpu_mhz,
+            cpu_base_mhz,
+            gpu_temp: gpu.temp,
+            gpu_hot_at: gpu.hot_at,
+            gpu_fan_rpm: gpu.fan_rpm,
+            gpu_usage: self.gpu_total,
+            vram_used: counters.and_then(hardware::Counters::vram_used),
+            vram_total: gpu.vram_total,
+            disk_free,
+            disk_total,
+            battery: hardware::battery(),
+            uptime_secs: hardware::uptime_secs(),
+        }
+    }
+
+    fn set_efficiency(&mut self, app: &str, on: bool) -> Result<(), String> {
+        self.refuse_protected(app)?;
+        // On: throttle execution speed (EcoQoS) at idle priority, like Task
+        // Manager's efficiency mode. Off: let Windows decide again and put
+        // back the priority the user chose.
+        let mut state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+            StateMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+        };
+        let class = if on {
+            IDLE_PRIORITY_CLASS
+        } else {
+            match self.priorities.get(app).copied().unwrap_or_default() {
+                Priority::Low => BELOW_NORMAL_PRIORITY_CLASS,
+                Priority::Normal => NORMAL_PRIORITY_CLASS,
+                Priority::High => ABOVE_NORMAL_PRIORITY_CLASS,
+            }
+        };
+        let changed = self
+            .pids(app)?
+            .into_iter()
+            .filter(|&pid| {
+                let Some(process) = Handle::open_process(PROCESS_SET_INFORMATION, pid) else {
+                    return false;
+                };
+                let throttled = unsafe {
+                    SetProcessInformation(
+                        process.0,
+                        ProcessPowerThrottling,
+                        &mut state as *mut _ as *const c_void,
+                        size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                    )
+                } != 0;
+                let prioritized = unsafe { SetPriorityClass(process.0, class) } != 0;
+                throttled || prioritized
+            })
+            .count();
+        if changed == 0 {
+            return Err(format!("Windows didn't allow changing {app}"));
+        }
+        if on {
+            self.efficient.insert(app.to_string());
+        } else {
+            self.efficient.remove(app);
+        }
+        Ok(())
+    }
+
+    fn publisher(&mut self, app: &str) -> Option<Signature> {
+        let path = self.app_path(app)?;
+        if let Some(known) = self.signatures.get(&path) {
+            return Some(known.clone());
+        }
+        let checked = signature::check(&path);
+        self.signatures.insert(path, checked.clone());
+        Some(checked)
+    }
+
+    fn restart(&mut self, app: &str) -> Result<(), String> {
+        self.refuse_protected(app)?;
+        let path = self.app_path(app).ok_or_else(|| format!("Can't tell where {app} is installed"))?;
+        let pids = self.pids(app)?;
+        self.force_quit(app)?;
+        // Single-instance apps would hand the new launch to the dying copy.
+        for pid in pids {
+            wait_for_exit(pid, Duration::from_secs(3));
+        }
+        std::process::Command::new(&path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| format!("{app} closed, but Windows couldn't start it again"))
+    }
+
     fn run(&mut self, command: &str) -> Result<(), String> {
         let command = command.trim();
         if command.is_empty() {
@@ -686,7 +873,8 @@ impl MemorySource for WindowsSource {
 
     fn locker(&mut self, pid: u32) -> Locker {
         let app = self.app_of(pid).unwrap_or_else(|| format!("Process {pid}"));
-        Locker { pid, restart: NEVER_CLOSE.contains(&app.as_str()), app }
+        let system = pid <= 4 || session_of(pid) == Some(0) || self.system_apps.contains(&app);
+        Locker { pid, restart: NEVER_CLOSE.contains(&app.as_str()), system, app }
     }
 
     fn end_process(&mut self, pid: u32) -> Result<String, String> {
@@ -694,6 +882,15 @@ impl MemorySource for WindowsSource {
             return Err("That's RAM Optimizer itself".into());
         }
         let name = self.app_of(pid);
+        // Never Windows' own processes: the kernel, services (session 0) and
+        // system programs. Ending some of them (csrss, wininit) crashes the PC.
+        let windows_own = pid <= 4
+            || session_of(pid) == Some(0)
+            || name.as_ref().is_some_and(|n| self.system_apps.contains(n));
+        if windows_own {
+            let what = name.unwrap_or_else(|| format!("Process {pid}"));
+            return Err(format!("{what} is part of Windows, so RAM Optimizer won't end it"));
+        }
         let process = Handle::open_process(PROCESS_TERMINATE, pid)
             .ok_or_else(|| format!("Windows didn't allow ending process {pid}. Admin mode may help."))?;
         if unsafe { TerminateProcess(process.0, 1) } == 0 {
@@ -738,7 +935,7 @@ impl MemorySource for WindowsSource {
     }
 
     fn close(&mut self, app: &str) -> Result<bool, String> {
-        refuse_protected(app)?;
+        self.refuse_protected(app)?;
         let windows = top_level_windows(&self.pids(app)?);
         for &window in &windows {
             unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
@@ -747,7 +944,7 @@ impl MemorySource for WindowsSource {
     }
 
     fn force_quit(&mut self, app: &str) -> Result<(), String> {
-        refuse_protected(app)?;
+        self.refuse_protected(app)?;
         let ended = self
             .pids(app)?
             .into_iter()
@@ -765,11 +962,16 @@ impl MemorySource for WindowsSource {
     }
 }
 
-fn refuse_protected(app: &str) -> Result<(), String> {
-    if NEVER_CLOSE.contains(&app) {
-        return Err(format!("{app} runs the taskbar, so it can't be closed here"));
+impl WindowsSource {
+    fn refuse_protected(&self, app: &str) -> Result<(), String> {
+        if NEVER_CLOSE.contains(&app) {
+            return Err(format!("{app} runs the taskbar, so it can't be closed here"));
+        }
+        if self.system_apps.contains(app) {
+            return Err(format!("{app} is part of Windows, so RAM Optimizer leaves it alone"));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Visible, unowned windows (the ones with a taskbar button) of these processes.
@@ -995,6 +1197,13 @@ fn icon_pixels(icon: HICON) -> Option<Icon> {
     pixels.flatten()
 }
 
+/// The current time as a FILETIME (100 ns ticks since 1601).
+fn filetime_now() -> u64 {
+    const EPOCH_DIFFERENCE: u64 = 11_644_473_600;
+    let since_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    (since_unix.as_secs() + EPOCH_DIFFERENCE) * 10_000_000 + u64::from(since_unix.subsec_nanos() / 100)
+}
+
 fn process_path(pid: u32) -> Option<String> {
     let process = Handle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid)?;
     let mut buffer = vec![0u16; 1024];
@@ -1098,7 +1307,7 @@ fn process_memory(pid: u32) -> Option<ProcessMemory> {
 
 /// Memory, total CPU time (100 ns ticks) and total bytes read and written of
 /// a process, with one handle.
-fn process_stats(pid: u32) -> Option<(ProcessMemory, u64, u64)> {
+fn process_stats(pid: u32) -> Option<(ProcessMemory, u64, u64, u64)> {
     let process = Handle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid)?;
     let memory = memory_of(&process)?;
     let mut times = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
@@ -1106,13 +1315,14 @@ fn process_stats(pid: u32) -> Option<(ProcessMemory, u64, u64)> {
     let ok = unsafe { GetProcessTimes(process.0, created, exited, kernel, user) } != 0;
     let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
     let cpu = if ok { ticks(kernel) + ticks(user) } else { 0 };
+    let started = if ok { ticks(created) } else { 0 };
     let mut io: IO_COUNTERS = unsafe { zeroed() };
     let io = if unsafe { GetProcessIoCounters(process.0, &mut io) } != 0 {
         io.ReadTransferCount + io.WriteTransferCount
     } else {
         0
     };
-    Some((memory, cpu, io))
+    Some((memory, cpu, io, started))
 }
 
 fn memory_of(process: &Handle) -> Option<ProcessMemory> {
@@ -1173,6 +1383,35 @@ pub(crate) fn app_name(exe: &str) -> Option<String> {
     let mut chars = original.chars();
     let first = chars.next()?;
     Some(first.to_uppercase().chain(chars).collect())
+}
+
+/// Friendly names for Windows' own processes, like Task Manager's.
+fn system_name(exe: &str) -> String {
+    let stem = exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(exe);
+    let friendly = match stem.to_lowercase().as_str() {
+        "svchost" => "Service Host",
+        "csrss" => "Client Server Runtime",
+        "dwm" => "Desktop Window Manager",
+        "lsass" => "Local Security Authority",
+        "services" => "Services and Controller",
+        "smss" => "Windows Session Manager",
+        "wininit" => "Windows Start-Up",
+        "winlogon" => "Windows Logon",
+        "runtimebroker" => "Runtime Broker",
+        "searchhost" | "searchapp" => "Search",
+        "msmpeng" => "Antimalware Service",
+        "spoolsv" => "Print Spooler",
+        "fontdrvhost" => "Font Driver Host",
+        "ctfmon" => "Text Input",
+        "registry" => "Registry",
+        "system" | "" => "System",
+        _ => "",
+    };
+    if !friendly.is_empty() {
+        return friendly.to_string();
+    }
+    let mut chars = stem.chars();
+    chars.next().map_or("System".to_string(), |first| first.to_uppercase().chain(chars).collect())
 }
 
 fn memory_priority(pid: u32) -> Option<u32> {
@@ -1275,6 +1514,14 @@ impl Drop for FreeCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_windows_processes() {
+        assert_eq!(system_name("svchost.exe"), "Service Host");
+        assert_eq!(system_name("MsMpEng.exe"), "Antimalware Service");
+        assert_eq!(system_name("audiodg.exe"), "Audiodg");
+        assert_eq!(system_name("System"), "System");
+    }
 
     #[test]
     fn names_apps() {

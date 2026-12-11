@@ -5,7 +5,8 @@
 // file?" for files Windows won't delete.
 
 import { Palette, Icons, NeuButton, Raised, Inset, SoftShadow } from "neu.slint";
-import { AppBadge, Chip, LiveChart, NeuToggle, Segmented, TrafficLights } from "widgets.slint";
+import { AppBadge, ChartSeries, Chip, LiveChart, NeuSlider, NeuToggle, Segmented, SeriesChip, SettingRow, TrafficLights } from "widgets.slint";
+export { ChartSeries }
 
 export struct TaskRow {
     // Non-empty: a section title ("Apps", "Background processes"), not an app.
@@ -16,13 +17,18 @@ export struct TaskRow {
     has-icon: bool,
     ram: string,
     cpu: string,
+    gpu: string,
     disk: string,
+    // Very low ... Very high, like Windows Task Manager's Power usage.
+    power: string,
     // "open", "idle 17m", "+44 MB/min", "not responding", "paused", "closed"...
     status: string,
     status-warn: bool,
     startup: bool,
     gone: bool,
     closing: bool,
+    // Part of Windows or unreadable: no End button.
+    locked: bool,
 }
 
 export struct ProcessRow {
@@ -44,10 +50,78 @@ export struct StartupItem {
     enabled: bool,
 }
 
+// One slice of the RAM pie, and its row in the legend.
+export struct MemorySlice {
+    // Identifies it for actions: "app:Chrome", "other", "windows", "kernel",
+    // "compressed", "cache", "free".
+    key: string,
+    label: string,
+    size: string,
+    percent: string,
+    // Index into Palette.slices, and how strong (1 full, lower is lighter).
+    color: int,
+    shade: float,
+    // SVG path of the slice on the 260 x 260 pie.
+    commands: string,
+    // Where it sits, in fractions of a turn clockwise from the top, and the
+    // direction it pops out in when hovered or picked.
+    start: float,
+    end: float,
+    dx: float,
+    dy: float,
+    selected: bool,
+}
+
+// One app in "What's heating your PC".
+export struct HeatRow {
+    name: string,
+    letter: string,
+    icon: image,
+    has-icon: bool,
+    // Its share of the PC's CPU and GPU load, 0 to 1, and as text.
+    share: float,
+    percent: string,
+    detail: string,
+}
+
+// A hardware reading: a title, one big value, a line under it, and an
+// optional temperature colored by how warm it is.
+component StatTile inherits Rectangle {
+    in property <string> title;
+    in property <string> value;
+    in property <string> detail;
+    in property <string> temp;
+    // 0 cool, 1 warm, 2 hot.
+    in property <int> temp-level;
+
+    height: 112px;
+    Inset { width: root.width; height: root.height; radius: 22px; depth: 6px; }
+    VerticalLayout {
+        padding: 16px;
+        padding-left: 20px;
+        spacing: 2px;
+        alignment: start;
+        HorizontalLayout {
+            Text { text: root.title; font-size: 12px; color: Palette.ink-soft; }
+            Rectangle { horizontal-stretch: 1; }
+            if root.temp != "" : Text {
+                text: root.temp;
+                font-size: 13px;
+                font-weight: 700;
+                color: root.temp-level == 2 ? Palette.warn-ink : root.temp-level == 1 ? Palette.accent : Palette.good;
+            }
+        }
+        Text { text: root.value; font-size: 24px; color: Palette.ink; overflow: elide; }
+        Text { text: root.detail; font-size: 12px; color: Palette.ink-soft; overflow: elide; }
+    }
+}
+
 export struct LockerRow {
     pid: int,
     // File Explorer: restarted rather than ended, since it runs the taskbar.
     restart: bool,
+    // Part of Windows: shown, never ended.
+    system: bool,
     name: string,
     letter: string,
     icon: image,
@@ -129,7 +203,7 @@ component SearchField inherits Rectangle {
 // Everything the task manager card shows and does. A global, so Rust
 // fills it the same way whether the card sits next to the main card or alone.
 export global TaskManager {
-    // 0 apps, 1 startup, 2 unlock a file.
+    // 0 apps, 1 performance, 2 memory, 3 startup, 4 unlock a file.
     in-out property <int> tab: 0;
     // Opened by itself from Explorer's right-click menu, without the main card.
     in-out property <bool> standalone;
@@ -144,11 +218,20 @@ export global TaskManager {
     in-out property <string> cpu-value;
     in-out property <string> cpu-line;
     in-out property <string> cpu-area;
-    in-out property <string> cpu-overlay;
+    in-out property <[float]> cpu-points;
     in-out property <string> ram-value;
     in-out property <string> ram-line;
     in-out property <string> ram-area;
-    in-out property <string> ram-overlay;
+    in-out property <[float]> ram-points;
+    in-out property <float> ram-top;
+    // 0 last minute, 1 last 5 minutes, 2 last 30 minutes.
+    in-out property <int> chart-range;
+    // Seconds between chart points, and the left edge's label.
+    in-out property <int> chart-step: 1;
+    in-out property <string> chart-since;
+    // The biggest apps, each with its own line you can show.
+    in-out property <[ChartSeries]> chart-series;
+    callback chart-pin(string);
     in-out property <string> ram-scale;
     // An app that has stopped responding, for the banner; empty when none.
     in-out property <string> hung-app;
@@ -162,6 +245,20 @@ export global TaskManager {
     in-out property <string> selected-letter;
     in-out property <image> selected-icon;
     in-out property <bool> selected-has-icon;
+    in-out property <string> selected-gpu;
+    in-out property <string> selected-vram;
+    // "Signed by Google LLC", or a warning when unsigned.
+    in-out property <string> selected-publisher;
+    in-out property <bool> selected-signed;
+    in-out property <bool> selected-efficient;
+    in-out property <bool> selected-remembered;
+    // Why it can't be changed (part of Windows, needs admin); empty otherwise.
+    in-out property <string> selected-locked;
+    // RAM limit: "None" or "2 GB", and the slider's start and end in tenths of a GB.
+    in-out property <string> selected-limit-text;
+    in-out property <bool> selected-limited;
+    in-out property <int> selected-limit-tenths;
+    in-out property <int> selected-limit-max;
     in-out property <bool> selected-paused;
     // 0 low, 1 normal, 2 high.
     in-out property <int> selected-priority: 1;
@@ -169,7 +266,7 @@ export global TaskManager {
     // "New task": a box to start a program, folder or website.
     in-out property <bool> run-open;
     in-out property <string> run-text;
-    // 0 name, 1 RAM, 2 CPU, 3 disk.
+    // 0 name, 1 RAM, 2 CPU, 3 GPU, 4 disk.
     in-out property <int> sort-column: 1;
     in-out property <bool> sort-desc: true;
     in-out property <string> filter;
@@ -177,6 +274,55 @@ export global TaskManager {
     // Startup tab.
     in-out property <[StartupItem]> startup;
     in-out property <string> startup-summary;
+
+    // Performance tab: tiles, then what's heating the PC.
+    in-out property <string> cpu-tile-value;
+    in-out property <string> cpu-tile-detail;
+    in-out property <string> cpu-temp;
+    in-out property <int> cpu-temp-level;
+    in-out property <string> gpu-tile-value;
+    in-out property <string> gpu-tile-detail;
+    in-out property <string> gpu-temp;
+    in-out property <int> gpu-temp-level;
+    in-out property <string> memory-tile-value;
+    in-out property <string> memory-tile-detail;
+    in-out property <string> vram-tile-value;
+    in-out property <string> vram-tile-detail;
+    in-out property <string> disk-tile-value;
+    in-out property <string> disk-tile-detail;
+    in-out property <string> power-tile-title;
+    in-out property <string> power-tile-value;
+    in-out property <string> power-tile-detail;
+    in-out property <string> heat-summary;
+
+    // Memory tab: the RAM pie, and what the selected slice is.
+    in-out property <[MemorySlice]> mem-slices;
+    in-out property <string> mem-summary;
+    in-out property <string> mem-center-value;
+    in-out property <string> mem-center-detail;
+    in-out property <string> mem-selected;
+    in-out property <string> mem-title;
+    in-out property <string> mem-explain;
+    // Why to be careful ending it; 1 means warn, 2 means it can't be ended.
+    in-out property <string> mem-caution;
+    in-out property <int> mem-caution-level;
+    // The button for it ("End Chrome", "Restart File Explorer", "Clear the
+    // cache", "See them in Apps"), empty for none.
+    in-out property <string> mem-action;
+    callback mem-act(string);
+    // The selected app's processes (the inner ring).
+    in-out property <[MemorySlice]> mem-processes;
+    // An opened group ("other" or "windows"), empty for the whole pie.
+    in-out property <string> mem-drill;
+    in-out property <string> mem-drill-title;
+    // What's under the pointer, for the pie's center.
+    in-out property <string> mem-hovered;
+    in-out property <string> mem-hover-value;
+    in-out property <string> mem-hover-detail;
+    // The pointer over the pie: ring 1 outer, 2 inner, 0 neither, and the
+    // fraction of a turn clockwise from the top.
+    callback mem-hover(int, float);
+    in-out property <[HeatRow]> heat;
 
     // Unlock tab.
     in-out property <string> unlock-path;
@@ -205,6 +351,11 @@ export global TaskManager {
     callback set-paused(string, bool);
     callback set-priority(string, int);
     callback run-task(string);
+    callback set-efficiency(string, bool);
+    callback set-remember(string, bool);
+    // Tenths of a GB; 0 removes the limit.
+    callback set-limit(string, int);
+    callback restart-app(string);
 }
 
 // The task manager card itself; the main window places it next to the
@@ -222,7 +373,9 @@ export component TaskManagerCard inherits Rectangle {
     // Column widths, shared by the header and the rows.
     property <length> col-ram: 72px;
     property <length> col-cpu: 54px;
+    property <length> col-gpu: 54px;
     property <length> col-disk: 76px;
+    property <length> col-power: 78px;
     property <length> col-status: 118px;
     property <length> col-end: 32px;
 
@@ -283,7 +436,7 @@ export component TaskManagerCard inherits Rectangle {
                 }
                 Segmented {
                     horizontal-stretch: 1;
-                    options: ["Apps", "Startup", "Unlock a file"];
+                    options: ["Apps", "Performance", "Memory", "Startup", "Unlock a file"];
                     selected: TaskManager.tab;
                     changed(t) => {
                         TaskManager.tab = t;
@@ -297,7 +450,9 @@ export component TaskManagerCard inherits Rectangle {
                 height: 14px;
                 text: TaskManager.status != "" ? TaskManager.status
                     : TaskManager.tab == 0 ? TaskManager.count-text
-                    : TaskManager.tab == 1 ? TaskManager.startup-summary
+                    : TaskManager.tab == 1 ? TaskManager.heat-summary
+                    : TaskManager.tab == 2 ? TaskManager.mem-summary
+                    : TaskManager.tab == 3 ? TaskManager.startup-summary
                     : "Windows won't delete or move a file? Find the app that has it open.";
                 font-size: 11px;
                 color: TaskManager.status != "" ? Palette.warn-ink : Palette.ink-soft;
@@ -359,9 +514,13 @@ export component TaskManagerCard inherits Rectangle {
                         value: TaskManager.cpu-value;
                         line: TaskManager.cpu-line;
                         area: TaskManager.cpu-area;
-                        overlay: TaskManager.cpu-overlay;
-                        overlay-label: TaskManager.selected;
-                        scale: "100%";
+                        points: TaskManager.cpu-points;
+                        series: TaskManager.chart-series;
+                        which: 0;
+                        top-label: "100%";
+                        mid-label: "50%";
+                        step: TaskManager.chart-step;
+                        since: TaskManager.chart-since;
                         plot-width: 414px;
                     }
                     LiveChart {
@@ -369,10 +528,37 @@ export component TaskManagerCard inherits Rectangle {
                         value: TaskManager.ram-value;
                         line: TaskManager.ram-line;
                         area: TaskManager.ram-area;
-                        overlay: TaskManager.ram-overlay;
-                        overlay-label: TaskManager.selected;
-                        scale: TaskManager.ram-scale;
+                        points: TaskManager.ram-points;
+                        series: TaskManager.chart-series;
+                        which: 1;
+                        top: TaskManager.ram-top;
+                        top-label: TaskManager.ram-scale;
+                        mid-label: floor(TaskManager.ram-top / 2 + 0.5) + " GB";
+                        step: TaskManager.chart-step;
+                        since: TaskManager.chart-since;
                         plot-width: 414px;
+                    }
+                }
+
+                // Which apps get their own line, and how far back to look.
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: "Lines:"; font-size: 11px; color: Palette.ink-soft; vertical-alignment: center; }
+                    for s in TaskManager.chart-series : SeriesChip {
+                        text: s.name;
+                        dot: Palette.series[s.color];
+                        on: s.on;
+                        toggled => { TaskManager.chart-pin(s.name); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Segmented {
+                        width: 210px;
+                        options: ["1 min", "5 min", "30 min"];
+                        selected: TaskManager.chart-range;
+                        changed(index) => {
+                            TaskManager.chart-range = index;
+                            TaskManager.changed();
+                        }
                     }
                 }
 
@@ -458,14 +644,24 @@ export component TaskManagerCard inherits Rectangle {
                             sort(c) => { TaskManager.sort-desc = TaskManager.sort-column == c ? !TaskManager.sort-desc : true; TaskManager.sort-column = c; TaskManager.changed(); }
                         }
                         ColumnTitle {
-                            width: root.col-disk;
-                            text: "Disk";
+                            width: root.col-gpu;
+                            text: "GPU";
                             column: 3;
                             align: right;
                             sort-column: TaskManager.sort-column;
                             sort-desc: TaskManager.sort-desc;
                             sort(c) => { TaskManager.sort-desc = TaskManager.sort-column == c ? !TaskManager.sort-desc : true; TaskManager.sort-column = c; TaskManager.changed(); }
                         }
+                        ColumnTitle {
+                            width: root.col-disk;
+                            text: "Disk";
+                            column: 4;
+                            align: right;
+                            sort-column: TaskManager.sort-column;
+                            sort-desc: TaskManager.sort-desc;
+                            sort(c) => { TaskManager.sort-desc = TaskManager.sort-column == c ? !TaskManager.sort-desc : true; TaskManager.sort-column = c; TaskManager.changed(); }
+                        }
+                        Text { width: root.col-power; text: "Power"; font-size: 11px; color: Palette.ink-soft; vertical-alignment: center; }
                         Text { width: root.col-status; text: "Status"; font-size: 11px; color: Palette.ink-soft; vertical-alignment: center; }
                         Rectangle { width: root.col-end; }
                     }
@@ -572,7 +768,9 @@ export component TaskManagerCard inherits Rectangle {
                                         }
                                         Text { width: root.col-ram; text: item.ram; font-size: 13px; color: Palette.ink; horizontal-alignment: right; vertical-alignment: center; }
                                         Text { width: root.col-cpu; text: item.cpu; font-size: 13px; color: Palette.ink; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { width: root.col-gpu; text: item.gpu; font-size: 13px; color: Palette.ink; horizontal-alignment: right; vertical-alignment: center; }
                                         Text { width: root.col-disk; text: item.disk; font-size: 13px; color: Palette.ink-soft; horizontal-alignment: right; vertical-alignment: center; }
+                                        Text { width: root.col-power; text: item.power; font-size: 12px; color: Palette.ink-soft; vertical-alignment: center; }
                                         HorizontalLayout {
                                             width: root.col-status;
                                             spacing: 4px;
@@ -584,7 +782,7 @@ export component TaskManagerCard inherits Rectangle {
                                         }
                                         VerticalLayout {
                                             alignment: center;
-                                            if !item.gone && !item.closing : NeuButton {
+                                            if !item.gone && !item.closing && !item.locked : NeuButton {
                                                 width: root.col-end;
                                                 height: 32px;
                                                 depth: 3px;
@@ -593,7 +791,7 @@ export component TaskManagerCard inherits Rectangle {
                                                 label: "End " + item.name;
                                                 clicked => { root.confirming = item.name; }
                                             }
-                                            if item.gone || item.closing : Rectangle { width: root.col-end; }
+                                            if item.gone || item.closing || item.locked : Rectangle { width: root.col-end; }
                                         }
                                     }
                                 }
@@ -604,8 +802,383 @@ export component TaskManagerCard inherits Rectangle {
                 }
             }
 
-            // ------------------------------------------------------- Startup
+            // --------------------------------------------------- Performance
             if TaskManager.tab == 1 : VerticalLayout {
+                spacing: 12px;
+                vertical-stretch: 1;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    StatTile {
+                        title: "CPU";
+                        value: TaskManager.cpu-tile-value;
+                        detail: TaskManager.cpu-tile-detail;
+                        temp: TaskManager.cpu-temp;
+                        temp-level: TaskManager.cpu-temp-level;
+                    }
+                    StatTile {
+                        title: "GPU";
+                        value: TaskManager.gpu-tile-value;
+                        detail: TaskManager.gpu-tile-detail;
+                        temp: TaskManager.gpu-temp;
+                        temp-level: TaskManager.gpu-temp-level;
+                    }
+                    StatTile {
+                        title: "Memory";
+                        value: TaskManager.memory-tile-value;
+                        detail: TaskManager.memory-tile-detail;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    StatTile {
+                        title: "GPU memory";
+                        value: TaskManager.vram-tile-value;
+                        detail: TaskManager.vram-tile-detail;
+                    }
+                    StatTile {
+                        title: "Disk";
+                        value: TaskManager.disk-tile-value;
+                        detail: TaskManager.disk-tile-detail;
+                    }
+                    StatTile {
+                        title: TaskManager.power-tile-title;
+                        value: TaskManager.power-tile-value;
+                        detail: TaskManager.power-tile-detail;
+                    }
+                }
+
+                // Which apps make the most heat: their share of the CPU and GPU load.
+                Inset {
+                    vertical-stretch: 1;
+                    radius: 24px;
+                    depth: 6px;
+                    VerticalLayout {
+                        padding: 18px;
+                        padding-left: 22px;
+                        spacing: 4px;
+                        Text { text: "What's heating your PC"; font-size: 14px; color: Palette.ink; }
+                        Text { text: "Heat comes from work: each app's share of the CPU and GPU load right now."; font-size: 11px; color: Palette.ink-soft; }
+                        Rectangle { height: 6px; }
+                        for item in TaskManager.heat : HorizontalLayout {
+                            height: 40px;
+                            spacing: 12px;
+                            VerticalLayout {
+                                alignment: center;
+                                AppBadge {
+                                    size: 28px;
+                                    letter: item.letter;
+                                    icon: item.icon;
+                                    has-icon: item.has-icon;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                width: 170px;
+                                spacing: 1px;
+                                Text { text: item.name; font-size: 13px; color: Palette.ink; overflow: elide; }
+                                Text { text: item.detail; font-size: 11px; color: Palette.ink-soft; overflow: elide; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Rectangle {
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    background: Palette.track;
+                                    Rectangle {
+                                        x: 0;
+                                        width: parent.width * item.share;
+                                        height: 8px;
+                                        border-radius: 4px;
+                                        background: Palette.accent;
+                                        animate width { duration: 400ms; easing: ease-out; }
+                                    }
+                                }
+                            }
+                            Text { width: 44px; text: item.percent; font-size: 13px; color: Palette.ink; horizontal-alignment: right; vertical-alignment: center; }
+                        }
+                    }
+                }
+
+                Text {
+                    text: "CPU temperature comes from Windows' own sensor, which on most PCs sits near the CPU rather than on it. Exact readings need a driver that Windows blocks.";
+                    font-size: 10px;
+                    color: Palette.ink-faint;
+                    overflow: elide;
+                }
+            }
+
+            // -------------------------------------------------------- Memory
+            // Every byte of RAM in one pie: apps, Windows, cache and free.
+            // Hover for exact sizes, click a slice for what it is and what can
+            // safely be done, open a group to see inside it.
+            if TaskManager.tab == 2 : HorizontalLayout {
+                spacing: 24px;
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 12px;
+                    Rectangle {
+                        width: 260px;
+                        height: 260px;
+                        for slice in TaskManager.mem-slices : Path {
+                            property <bool> hot: TaskManager.mem-hovered == slice.key;
+                            property <float> lift: slice.selected ? 8 : self.hot ? 4 : 0;
+                            x: slice.dx * self.lift * 1px;
+                            y: slice.dy * self.lift * 1px;
+                            width: 260px;
+                            height: 260px;
+                            viewbox-width: 260;
+                            viewbox-height: 260;
+                            commands: slice.commands;
+                            fill: Palette.slices[slice.color];
+                            opacity: TaskManager.mem-selected == "" || slice.selected || self.hot ? 1 : 0.4;
+                            animate x, y, opacity { duration: 160ms; easing: ease-out; }
+                        }
+                        for slice in TaskManager.mem-processes : Path {
+                            property <bool> hot: TaskManager.mem-hovered == slice.key;
+                            width: 260px;
+                            height: 260px;
+                            viewbox-width: 260;
+                            viewbox-height: 260;
+                            commands: slice.commands;
+                            fill: Palette.slices[slice.color].transparentize(1 - slice.shade);
+                            opacity: self.hot ? 1 : 0.85;
+                            stroke: self.hot ? Palette.ink : transparent;
+                            stroke-width: 1px;
+                        }
+                        // The center: what's under the pointer, else the total.
+                        VerticalLayout {
+                            x: 70px;
+                            width: 120px;
+                            alignment: center;
+                            Text {
+                                text: TaskManager.mem-hovered != "" ? TaskManager.mem-hover-value : TaskManager.mem-center-value;
+                                font-size: TaskManager.mem-processes.length > 0 ? 18px : 24px;
+                                color: Palette.ink;
+                                horizontal-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: TaskManager.mem-hovered != "" ? TaskManager.mem-hover-detail : TaskManager.mem-center-detail;
+                                font-size: 11px;
+                                color: Palette.ink-soft;
+                                horizontal-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        pie-touch := TouchArea {
+                            mouse-cursor: TaskManager.mem-hovered != "" && !TaskManager.mem-hovered.is-empty ? pointer : default;
+                            function track() {
+                                let x = self.mouse-x / 1px - 130;
+                                let y = self.mouse-y / 1px - 130;
+                                let r = sqrt(x * x + y * y);
+                                let degrees = atan2(x, 0 - y) / 1deg;
+                                let fraction = degrees < 0 ? (degrees + 360) / 360 : degrees / 360;
+                                TaskManager.mem-hover(
+                                    r >= 78 && r <= 132 ? 1 : r >= 56 && r < 78 && TaskManager.mem-processes.length > 0 ? 2 : 0,
+                                    fraction);
+                            }
+                            changed mouse-x => { if (self.has-hover) { self.track(); } }
+                            changed mouse-y => { if (self.has-hover) { self.track(); } }
+                            changed has-hover => {
+                                if (!self.has-hover) { TaskManager.mem-hover(0, 0); }
+                            }
+                            clicked => {
+                                let key = TaskManager.mem-hovered;
+                                // Processes are just for reading; the outer ring picks.
+                                if (key != "" && !key.starts-with("pid:")) {
+                                    TaskManager.mem-selected = TaskManager.mem-selected == key ? "" : key;
+                                    root.confirming = "";
+                                    TaskManager.changed();
+                                }
+                            }
+                            double-clicked => {
+                                let key = TaskManager.mem-hovered;
+                                if (TaskManager.mem-drill == "" && (key == "other" || key == "windows")) {
+                                    TaskManager.mem-drill = key;
+                                    TaskManager.mem-selected = "";
+                                    TaskManager.mem-hovered = "";
+                                    TaskManager.changed();
+                                }
+                            }
+                        }
+                    }
+                    Text {
+                        text: TaskManager.mem-processes.length > 0 ? "Inner ring: its processes" : "";
+                        font-size: 11px;
+                        color: Palette.ink-faint;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 10px;
+
+                    // Inside a group: where you are, and the way back.
+                    if TaskManager.mem-drill != "" : HorizontalLayout {
+                        spacing: 8px;
+                        NeuButton {
+                            height: 30px;
+                            depth: 3px;
+                            text: "‹ All memory";
+                            font-size: 12px;
+                            clicked => {
+                                TaskManager.mem-drill = "";
+                                TaskManager.mem-selected = "";
+                                TaskManager.mem-hovered = "";
+                                root.confirming = "";
+                                TaskManager.changed();
+                            }
+                        }
+                        Text { text: TaskManager.mem-drill-title; font-size: 13px; color: Palette.ink-soft; vertical-alignment: center; }
+                    }
+
+                    // Legend: every slice, with its exact size and share of RAM.
+                    VerticalLayout {
+                        spacing: 0px;
+                        for slice in TaskManager.mem-slices : Rectangle {
+                            height: 28px;
+                            border-radius: 14px;
+                            background: slice.selected ? Palette.track
+                                : TaskManager.mem-hovered == slice.key ? Palette.track.transparentize(0.4)
+                                : transparent;
+                            legend-touch := TouchArea {
+                                accessible-role: button;
+                                accessible-label: slice.label + ", " + slice.size + ", " + slice.percent + " of RAM";
+                                accessible-action-default => {
+                                    TaskManager.mem-selected = TaskManager.mem-selected == slice.key ? "" : slice.key;
+                                    TaskManager.changed();
+                                }
+                                changed has-hover => {
+                                    if (self.has-hover) {
+                                        TaskManager.mem-hovered = slice.key;
+                                        TaskManager.mem-hover-value = slice.size;
+                                        TaskManager.mem-hover-detail = slice.label + " · " + slice.percent;
+                                    } else if (TaskManager.mem-hovered == slice.key) {
+                                        TaskManager.mem-hovered = "";
+                                    }
+                                }
+                                clicked => {
+                                    TaskManager.mem-selected = TaskManager.mem-selected == slice.key ? "" : slice.key;
+                                    root.confirming = "";
+                                    TaskManager.changed();
+                                }
+                                double-clicked => {
+                                    if (TaskManager.mem-drill == "" && (slice.key == "other" || slice.key == "windows")) {
+                                        TaskManager.mem-drill = slice.key;
+                                        TaskManager.mem-selected = "";
+                                        TaskManager.changed();
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle { width: 10px; height: 10px; border-radius: 5px; background: Palette.slices[slice.color]; }
+                                }
+                                Text { horizontal-stretch: 1; text: slice.label; font-size: 13px; color: Palette.ink; vertical-alignment: center; overflow: elide; }
+                                // A bar for its share, so sizes compare at a glance.
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 90px;
+                                        height: 4px;
+                                        border-radius: 2px;
+                                        background: Palette.track;
+                                        Rectangle {
+                                            x: 0;
+                                            width: max(2px, parent.width * (slice.end - slice.start));
+                                            height: parent.height;
+                                            border-radius: 2px;
+                                            background: Palette.slices[slice.color];
+                                        }
+                                    }
+                                }
+                                Text { width: 76px; text: slice.size; font-size: 13px; color: Palette.ink; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 40px; text: slice.percent; font-size: 12px; color: Palette.ink-soft; horizontal-alignment: right; vertical-alignment: center; }
+                            }
+                        }
+                    }
+
+                    // The selected slice: what it is, a warning, and the safe action.
+                    if TaskManager.mem-selected != "" : Raised {
+                        vertical-stretch: 1;
+                        radius: 24px;
+                        depth: 5px;
+                        VerticalLayout {
+                            padding: 18px;
+                            spacing: 6px;
+                            alignment: start;
+                            Text { text: TaskManager.mem-title; font-size: 16px; color: Palette.ink; overflow: elide; }
+                            Text { text: TaskManager.mem-explain; font-size: 12px; color: Palette.ink-soft; wrap: word-wrap; }
+                            if TaskManager.mem-caution != "" : Text {
+                                text: TaskManager.mem-caution;
+                                font-size: 12px;
+                                color: TaskManager.mem-caution-level == 2 ? Palette.ink-soft : Palette.warn-ink;
+                                wrap: word-wrap;
+                            }
+                            if TaskManager.mem-action != "" : HorizontalLayout {
+                                spacing: 8px;
+                                padding-top: 4px;
+                                if root.confirming == TaskManager.mem-selected : NeuButton {
+                                    height: 34px;
+                                    depth: 3px;
+                                    text: "Cancel";
+                                    font-size: 12px;
+                                    clicked => { root.confirming = ""; }
+                                }
+                                NeuButton {
+                                    property <bool> opens: TaskManager.mem-selected == "other" || TaskManager.mem-selected == "windows";
+                                    property <bool> shortcut: self.opens || TaskManager.mem-selected == "more";
+                                    height: 34px;
+                                    depth: 3px;
+                                    // A warning needs a second, explicit click.
+                                    text: self.shortcut || root.confirming != TaskManager.mem-selected ? TaskManager.mem-action
+                                        : TaskManager.mem-caution-level == 1 ? "Yes, " + TaskManager.mem-action
+                                        : "Sure? " + TaskManager.mem-action;
+                                    warn: !self.shortcut && (root.confirming == TaskManager.mem-selected || TaskManager.mem-caution-level == 1);
+                                    font-size: 12px;
+                                    clicked => {
+                                        if (self.opens) {
+                                            TaskManager.mem-drill = TaskManager.mem-selected;
+                                            TaskManager.mem-selected = "";
+                                            TaskManager.mem-hovered = "";
+                                            TaskManager.changed();
+                                        } else if (self.shortcut) {
+                                            TaskManager.mem-act(TaskManager.mem-selected);
+                                        } else if (root.confirming == TaskManager.mem-selected) {
+                                            root.confirming = "";
+                                            TaskManager.mem-act(TaskManager.mem-selected);
+                                        } else {
+                                            root.confirming = TaskManager.mem-selected;
+                                        }
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                        }
+                    }
+                    if TaskManager.mem-selected == "" : Text {
+                        text: TaskManager.mem-drill == ""
+                            ? "Hover the pie for exact sizes. Click a slice for what you can do; double-click a group to open it."
+                            : "Click an app for what it is and what you can do.";
+                        font-size: 12px;
+                        color: Palette.ink-soft;
+                        wrap: word-wrap;
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+            }
+
+            // ------------------------------------------------------- Startup
+            if TaskManager.tab == 3 : VerticalLayout {
                 spacing: 10px;
                 vertical-stretch: 1;
 
@@ -684,7 +1257,7 @@ export component TaskManagerCard inherits Rectangle {
             }
 
             // ------------------------------------------------ Unlock a file
-            if TaskManager.tab == 2 : VerticalLayout {
+            if TaskManager.tab == 4 : VerticalLayout {
                 spacing: 12px;
                 vertical-stretch: 1;
 
@@ -788,7 +1361,11 @@ export component TaskManagerCard inherits Rectangle {
                                             overflow: elide;
                                         }
                                     }
-                                    VerticalLayout {
+                                    if locker.system : VerticalLayout {
+                                        alignment: center;
+                                        Text { text: "Part of Windows"; font-size: 12px; color: Palette.ink-faint; }
+                                    }
+                                    if !locker.system : VerticalLayout {
                                         alignment: center;
                                         NeuButton {
                                             height: 30px;
@@ -857,8 +1434,23 @@ export component TaskManagerCard inherits Rectangle {
 // its processes. A card of its own under the main card, next to the task
 // manager, so the app list keeps the task manager's full height.
 export component AppDetailsCard inherits Rectangle {
-    // Asking before ending, so the once-a-second refresh doesn't lose it.
-    property <bool> confirming;
+    // Asking before ending or restarting, so the refresh doesn't lose it.
+    property <string> confirming;
+    // The RAM limit slider is open, and its value in tenths of a GB (kept here
+    // so the once-a-second refresh doesn't move the knob under the pointer).
+    property <bool> editing-limit;
+    property <int> limit-draft;
+    changed editing-limit => {
+        if (self.editing-limit) {
+            self.limit-draft = TaskManager.selected-limit-tenths;
+        }
+    }
+    // A half-finished "Sure?" or open slider never carries over to another app.
+    property <string> shown: TaskManager.selected;
+    changed shown => {
+        self.confirming = "";
+        self.editing-limit = false;
+    }
 
     // In the main card's style: raised off the page with the same shadow.
     SoftShadow {
@@ -885,105 +1477,229 @@ export component AppDetailsCard inherits Rectangle {
             wrap: word-wrap;
         }
 
-        // Calm by design: who it is, three numbers, two actions, its processes.
-        if TaskManager.selected != "" : VerticalLayout {
-            padding: 22px;
-            spacing: 18px;
+        // Calm at the top (who it is, three numbers, three actions); the
+        // settings and its processes scroll below.
+        if TaskManager.selected != "" : Flickable {
+            width: parent.width;
+            height: parent.height;
+            content-height: details.preferred-height;
 
-            HorizontalLayout {
-                spacing: 12px;
-                AppBadge {
-                    size: 44px;
-                    letter: TaskManager.selected-letter;
-                    icon: TaskManager.selected-icon;
-                    has-icon: TaskManager.selected-has-icon;
-                }
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 1;
-                    spacing: 2px;
-                    Text { text: TaskManager.selected; font-size: 20px; color: Palette.ink; overflow: elide; }
-                    Text { text: TaskManager.selected-activity; font-size: 13px; color: Palette.ink-soft; overflow: elide; }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    NeuButton {
-                        width: 34px;
-                        height: 34px;
-                        depth: 3px;
-                        icon: Icons.folder;
-                        icon-size: 15px;
-                        label: "Show " + TaskManager.selected + "'s file in Explorer";
-                        clicked => { TaskManager.open-location(TaskManager.selected); }
+            details := VerticalLayout {
+                alignment: start;
+                padding: 22px;
+                spacing: 16px;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    AppBadge {
+                        size: 44px;
+                        letter: TaskManager.selected-letter;
+                        icon: TaskManager.selected-icon;
+                        has-icon: TaskManager.selected-has-icon;
                     }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    NeuButton {
-                        width: 34px;
-                        height: 34px;
-                        depth: 3px;
-                        icon: Icons.search;
-                        icon-size: 15px;
-                        label: "Search the web for " + TaskManager.selected;
-                        clicked => { TaskManager.search-online(TaskManager.selected); }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text { text: TaskManager.selected; font-size: 20px; color: Palette.ink; overflow: elide; }
+                        Text { text: TaskManager.selected-activity; font-size: 13px; color: Palette.ink-soft; overflow: elide; }
                     }
-                }
-            }
-
-            HorizontalLayout {
-                for stat[i] in [TaskManager.selected-ram, TaskManager.selected-cpu, TaskManager.selected-disk] : VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 2px;
-                    Text { text: stat; font-size: 20px; color: Palette.ink; }
-                    Text { text: i == 0 ? "RAM" : i == 1 ? "CPU" : "Disk"; font-size: 12px; color: Palette.ink-soft; }
-                }
-            }
-
-            Segmented {
-                height: 34px;
-                options: ["Low priority", "Normal", "High priority"];
-                selected: TaskManager.selected-priority;
-                changed(p) => { TaskManager.set-priority(TaskManager.selected, p); }
-            }
-
-            HorizontalLayout {
-                spacing: 10px;
-                NeuButton {
-                    horizontal-stretch: 1;
-                    height: 40px;
-                    depth: 4px;
-                    text: TaskManager.selected-paused ? "Resume" : "Pause";
-                    font-size: 14px;
-                    active: TaskManager.selected-paused;
-                    label: (TaskManager.selected-paused ? "Resume " : "Pause ") + TaskManager.selected;
-                    clicked => { TaskManager.set-paused(TaskManager.selected, !TaskManager.selected-paused); }
-                }
-                NeuButton {
-                    horizontal-stretch: 1;
-                    height: 40px;
-                    depth: 4px;
-                    text: root.confirming ? "Sure?" : "End";
-                    warn: true;
-                    font-size: 14px;
-                    label: "End " + TaskManager.selected + " and all its processes";
-                    clicked => {
-                        if (root.confirming) {
-                            root.confirming = false;
-                            TaskManager.end-app(TaskManager.selected);
-                        } else {
-                            root.confirming = true;
+                    VerticalLayout {
+                        alignment: center;
+                        NeuButton {
+                            width: 34px;
+                            height: 34px;
+                            depth: 3px;
+                            icon: Icons.folder;
+                            icon-size: 15px;
+                            label: "Show " + TaskManager.selected + "'s file in Explorer";
+                            clicked => { TaskManager.open-location(TaskManager.selected); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        NeuButton {
+                            width: 34px;
+                            height: 34px;
+                            depth: 3px;
+                            icon: Icons.search;
+                            icon-size: 15px;
+                            label: "Search the web for " + TaskManager.selected;
+                            clicked => { TaskManager.search-online(TaskManager.selected); }
                         }
                     }
                 }
-            }
 
-            Text { text: TaskManager.selected-detail; font-size: 12px; color: Palette.ink-soft; }
-            Flickable {
-                vertical-stretch: 1;
-                content-height: TaskManager.processes.length * 28px;
+                if TaskManager.selected-publisher != "" : Text {
+                    text: TaskManager.selected-publisher;
+                    font-size: 12px;
+                    color: TaskManager.selected-signed ? Palette.good : Palette.warn-ink;
+                    overflow: elide;
+                }
+
+                HorizontalLayout {
+                    for stat[i] in [TaskManager.selected-ram, TaskManager.selected-cpu, TaskManager.selected-gpu, TaskManager.selected-vram] : VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text { text: stat; font-size: 18px; color: Palette.ink; }
+                        Text { text: i == 0 ? "RAM" : i == 1 ? "CPU" : i == 2 ? "GPU" : "GPU memory"; font-size: 11px; color: Palette.ink-soft; }
+                    }
+                }
+
+                if TaskManager.selected-locked != "" : Text {
+                    text: TaskManager.selected-locked;
+                    font-size: 13px;
+                    color: Palette.ink-soft;
+                    wrap: word-wrap;
+                }
+
+                if TaskManager.selected-locked == "" : VerticalLayout {
+                    spacing: 16px;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        NeuButton {
+                            horizontal-stretch: 1;
+                            height: 40px;
+                            depth: 4px;
+                            text: TaskManager.selected-paused ? "Resume" : "Pause";
+                            font-size: 14px;
+                            active: TaskManager.selected-paused;
+                            label: (TaskManager.selected-paused ? "Resume " : "Pause ") + TaskManager.selected;
+                            clicked => { TaskManager.set-paused(TaskManager.selected, !TaskManager.selected-paused); }
+                        }
+                        NeuButton {
+                            horizontal-stretch: 1;
+                            height: 40px;
+                            depth: 4px;
+                            text: root.confirming == "restart" ? "Sure?" : "Restart";
+                            font-size: 14px;
+                            label: "Close " + TaskManager.selected + " and open it again";
+                            clicked => {
+                                if (root.confirming == "restart") {
+                                    root.confirming = "";
+                                    TaskManager.restart-app(TaskManager.selected);
+                                } else {
+                                    root.confirming = "restart";
+                                }
+                            }
+                        }
+                        NeuButton {
+                            horizontal-stretch: 1;
+                            height: 40px;
+                            depth: 4px;
+                            text: root.confirming == "end" ? "Sure?" : "End";
+                            warn: true;
+                            font-size: 14px;
+                            label: "End " + TaskManager.selected + " and all its processes";
+                            clicked => {
+                                if (root.confirming == "end") {
+                                    root.confirming = "";
+                                    TaskManager.end-app(TaskManager.selected);
+                                } else {
+                                    root.confirming = "end";
+                                }
+                            }
+                        }
+                    }
+
+                    Segmented {
+                        height: 34px;
+                        options: ["Low priority", "Normal", "High priority"];
+                        selected: TaskManager.selected-priority;
+                        changed(p) => { TaskManager.set-priority(TaskManager.selected, p); }
+                    }
+
+                    SettingRow {
+                        title: "Efficiency mode";
+                        detail: "Slows it down so it saves power and stays out of the way";
+                        checked: TaskManager.selected-efficient;
+                        toggled(on) => { TaskManager.set-efficiency(TaskManager.selected, on); }
+                    }
+
+                    // RAM limit: a value and a button, or the slider while setting it.
+                    if !root.editing-limit : HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text { text: "RAM limit"; font-size: 13px; color: Palette.ink; }
+                            Text {
+                                text: TaskManager.selected-limited ? "Kept under " + TaskManager.selected-limit-text : "None";
+                                font-size: 11px;
+                                color: Palette.ink-soft;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            NeuButton {
+                                height: 30px;
+                                depth: 3px;
+                                text: TaskManager.selected-limited ? "Change" : "Set";
+                                font-size: 12px;
+                                active: TaskManager.selected-limited;
+                                accent-when-active: true;
+                                label: "Set the most RAM " + TaskManager.selected + " can use";
+                                clicked => { root.editing-limit = true; }
+                            }
+                        }
+                    }
+                    if root.editing-limit : VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            Text { text: "At most \{root.limit-draft / 10} GB"; font-size: 13px; color: Palette.ink; }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text { text: "lower is slower"; font-size: 11px; color: Palette.ink-faint; vertical-alignment: center; }
+                        }
+                        NeuSlider {
+                            minimum: 5;
+                            maximum: TaskManager.selected-limit-max;
+                            step: 5;
+                            value <=> root.limit-draft;
+                            accessible-label: "Most RAM " + TaskManager.selected + " can use";
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            NeuButton {
+                                horizontal-stretch: 1;
+                                height: 30px;
+                                depth: 3px;
+                                text: TaskManager.selected-limited ? "Remove" : "Cancel";
+                                font-size: 12px;
+                                clicked => {
+                                    root.editing-limit = false;
+                                    if (TaskManager.selected-limited) {
+                                        TaskManager.set-limit(TaskManager.selected, 0);
+                                    }
+                                }
+                            }
+                            NeuButton {
+                                horizontal-stretch: 1;
+                                height: 30px;
+                                depth: 3px;
+                                text: "Save";
+                                font-size: 12px;
+                                label: "Limit " + TaskManager.selected + " to " + (root.limit-draft / 10) + " GB";
+                                clicked => {
+                                    root.editing-limit = false;
+                                    TaskManager.set-limit(TaskManager.selected, root.limit-draft);
+                                }
+                            }
+                        }
+                    }
+
+                    SettingRow {
+                        title: "Remember for this app";
+                        detail: "Uses this priority and efficiency every time it starts";
+                        checked: TaskManager.selected-remembered;
+                        toggled(on) => { TaskManager.set-remember(TaskManager.selected, on); }
+                    }
+                }
+
                 VerticalLayout {
-                    alignment: start;
+                    spacing: 0px;
+                    Text { text: TaskManager.selected-detail; font-size: 12px; color: Palette.ink-soft; height: 22px; }
                     for process in TaskManager.processes : HorizontalLayout {
                         height: 28px;
                         Text { horizontal-stretch: 1; text: "Process " + process.pid; font-size: 13px; color: Palette.ink-soft; vertical-alignment: center; }
